@@ -34,13 +34,10 @@ def get_shared_components() -> tuple[RouterStore, ModelDiscovery, SmartRouter]:
 
 def _picker_catalog(force_refresh: bool = False) -> list[str]:
     _, discovery, _ = get_shared_components()
-    discovered = discovery.refresh_if_needed(force=bool(force_refresh))
-    models = list(VIRTUAL_MODELS)
-    for m in discovered:
-        full = f"{m['provider']}/{m['model_id']}"
-        if full not in models:
-            models.append(full)
-    return models
+    # Keep discovery DB warm in the background, but expose only the virtual smart models in the picker;
+    # individual providers/models appear under their own native/custom_providers entries.
+    discovery.refresh_if_needed(force=bool(force_refresh))
+    return list(VIRTUAL_MODELS)
 
 
 class SmartRouterProfile(ProviderProfile):

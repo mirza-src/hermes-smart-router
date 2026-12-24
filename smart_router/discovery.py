@@ -117,11 +117,39 @@ def load_router_config() -> dict[str, Any]:
 
 
 def get_configured_upstreams() -> list[dict[str, Any]]:
-    cfg = load_router_config()
-    custom = cfg.get("providers")
-    if isinstance(custom, list) and custom:
-        return [dict(p) for p in custom if isinstance(p, dict) and p.get("base_url")]
-    return [dict(p) for p in DEFAULT_UPSTREAM_PROVIDERS]
+    cfg_path = _hermes_home() / "config.yaml"
+    data: dict[str, Any] = {}
+    if cfg_path.exists():
+        try:
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            data = {}
+    sr_cfg = data.get("smart_router") or {}
+    custom_sr = sr_cfg.get("providers")
+    if isinstance(custom_sr, list) and custom_sr:
+        return [dict(p) for p in custom_sr if isinstance(p, dict) and p.get("base_url")]
+
+    upstreams = [dict(p) for p in DEFAULT_UPSTREAM_PROVIDERS]
+    seen_urls = {u["base_url"].rstrip("/").lower() for u in upstreams}
+    for cp in data.get("custom_providers") or []:
+        if not isinstance(cp, dict):
+            continue
+        url = str(cp.get("base_url") or cp.get("url") or "").strip().rstrip("/")
+        name = str(cp.get("name") or "").strip()
+        if not url or not name or url.lower() in seen_urls:
+            continue
+        seen_urls.add(url.lower())
+        upstreams.append(
+            {
+                "name": name.lower().replace(" ", "-"),
+                "base_url": url,
+                "api_key_env": str(cp.get("key_env") or "").strip(),
+                "is_local": _is_local_url(url),
+                "default_tier": "local-balanced" if _is_local_url(url) else "cloud-balanced",
+                "default_n_ctx": 65536,
+            }
+        )
+    return upstreams
 
 
 def _is_local_url(base_url: str) -> bool:
