@@ -32,6 +32,17 @@ def get_shared_components() -> tuple[RouterStore, ModelDiscovery, SmartRouter]:
         return _SHARED_STORE, _SHARED_DISCOVERY, _SHARED_ROUTER  # type: ignore[return-value]
 
 
+def _picker_catalog(force_refresh: bool = False) -> list[str]:
+    _, discovery, _ = get_shared_components()
+    discovered = discovery.refresh_if_needed(force=bool(force_refresh))
+    models = list(VIRTUAL_MODELS)
+    for m in discovered:
+        full = f"{m['provider']}/{m['model_id']}"
+        if full not in models:
+            models.append(full)
+    return models
+
+
 class SmartRouterProfile(ProviderProfile):
     """Dynamic self-improving model router provider profile."""
 
@@ -59,14 +70,7 @@ class SmartRouterProfile(ProviderProfile):
         return SmartRouterClient(store=store, router=router, session_id=session_id, timeout=timeout, agent_ref=agent_ref)
 
     def fetch_models(self, base_url: Optional[str] = None, api_key: Optional[str] = None, **kwargs: Any) -> list[str]:
-        _, discovery, _ = get_shared_components()
-        discovered = discovery.refresh_if_needed(force=bool(kwargs.get("force")))
-        models = list(VIRTUAL_MODELS)
-        for m in discovered:
-            full = f"{m['provider']}/{m['model_id']}"
-            if full not in models:
-                models.append(full)
-        return models
+        return _picker_catalog(bool(kwargs.get("force")))
 
 
 register_provider(
@@ -83,5 +87,8 @@ register_provider(
         base_url="smart-router://local",
         supports_health_check=False,
         default_aux_model="local-fast",
+        static_models=VIRTUAL_MODELS,
+        picker_catalog=_picker_catalog,
+        relay_aware_catalog=True,
     )
 )
