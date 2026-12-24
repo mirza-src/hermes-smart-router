@@ -1,0 +1,10 @@
+name: smart_router_ui
+kind: standalone
+version: 0.1.0
+manifest_version: 2
+description: "/limits command, read-only limits tool, and session/tool-failure feedback hooks for SmartRouter."
+author: mirza
+license: MIT
+tags: [router, limits, usage, monitoring]
+requires_hermes: ">=1.0.0"
+platforms: []

@@ -1,0 +1,18 @@
+name: smart_router
+kind: model-provider
+version: 0.1.0
+manifest_version: 2
+description: Self-improving dynamic model router, discovery engine, and rate-limit tracker replacing external LiteLLM proxy.
+author: mirza
+license: MIT
+tags: [model-provider, router, local-ai, rate-limit]
+requires_hermes: ">=1.0.0"
+platforms: []
+optional_env:
+  - GROQ_API_KEY
+  - OPENROUTER_API_KEY
+  - GEMINI_API_KEY
+  - ZENMUX_API_KEY
+  - NARAROUTER_API_KEY
+  - TOKENROUTER_API_KEY
+  - OPENCODE_API_KEY
