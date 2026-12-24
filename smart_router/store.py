@@ -101,10 +101,12 @@ class RouterStore:
         self._conn.commit()
 
     def upsert_discovered_models(self, models: list[dict[str, Any]]) -> None:
-        """Insert newly discovered models or refresh metadata for existing ones."""
+        """Insert newly discovered models, refresh metadata, and expire replaced IDs per provider."""
         now = time.time()
+        by_provider: dict[str, list[str]] = {}
         with self._lock:
             for m in models:
+                by_provider.setdefault(m["provider"], []).append(m["model_id"])
                 self._conn.execute(
                     """
                     INSERT INTO models (
@@ -134,6 +136,12 @@ class RouterStore:
                         now,
                         now,
                     ),
+                )
+            for prov, active_ids in by_provider.items():
+                placeholders = ",".join("?" for _ in active_ids)
+                self._conn.execute(
+                    f"UPDATE models SET last_seen_at = 0 WHERE provider = ? AND model_id NOT IN ({placeholders})",
+                    (prov, *active_ids),
                 )
             self._conn.commit()
 
