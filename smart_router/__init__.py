@@ -132,7 +132,7 @@ register_provider(
 
 register_provider(
     LocalTailnetProfile(
-        name="local",
+        name="tailnet_local",
         aliases=("local-tailnet",),
         display_name="Local",
         description="Local Tailnet GPUs (zephyrus, legion, macbook-pro)",
