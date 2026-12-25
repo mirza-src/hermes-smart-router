@@ -237,15 +237,13 @@ class SmartRouterClient:
                 ctk.setdefault("enable_thinking", False)
                 eb["chat_template_kwargs"] = ctk
                 call_kwargs["extra_body"] = eb
-            # OpenRouter expects extra_body.reasoning instead of top-level reasoning_effort.
+            # OpenRouter expects extra_body.reasoning.effort instead of top-level reasoning_effort.
             if "openrouter.ai" in str(cand.get("base_url") or "").lower() and "reasoning_effort" in call_kwargs:
                 effort_val = str(call_kwargs.pop("reasoning_effort") or "").strip().lower()
-                eb = dict(call_kwargs.get("extra_body") or {})
-                if effort_val == "none":
-                    eb["reasoning"] = {"enabled": False}
-                elif effort_val:
+                if effort_val:
+                    eb = dict(call_kwargs.get("extra_body") or {})
                     eb["reasoning"] = {"effort": effort_val}
-                call_kwargs["extra_body"] = eb
+                    call_kwargs["extra_body"] = eb
             if extra_headers:
                 call_kwargs["extra_headers"] = extra_headers
             else:
