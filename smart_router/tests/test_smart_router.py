@@ -361,6 +361,25 @@ class SmartRouterTests(unittest.TestCase):
             )
             self.assertEqual([m["model_id"] for m in cloud_cands], ["z-ai/glm-5.3:free"])
 
+    def test_is_model_allowed_overrides_free_only_in_discovery(self) -> None:
+        parsed = _parse_models_payload(
+            {
+                "data": [
+                    {"id": "openrouter/free", "context_length": 200000},
+                    {"id": "vendor/custom-allow", "context_length": 128000},
+                    {"id": "z-ai/glm-5.3:free", "context_length": 128000},
+                ]
+            },
+            {
+                "name": "openrouter",
+                "base_url": "https://openrouter.ai/api/v1",
+                "is_local": False,
+                "free_only": True,
+                "is_model_allowed": lambda mid: mid in ("openrouter/free", "vendor/custom-allow"),
+            },
+        )
+        self.assertEqual([m["model_id"] for m in parsed], ["openrouter/free", "vendor/custom-allow"])
+
 
 if __name__ == "__main__":
     unittest.main()

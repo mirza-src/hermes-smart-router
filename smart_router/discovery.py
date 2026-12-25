@@ -40,9 +40,27 @@ def is_free_model(model_id: str, *, base_url: str = "", provider: str = "") -> b
     mid = str(model_id or "").strip().lower()
     if not mid:
         return False
-    if mid == "openrouter/free" or _FREE_RE.search(mid):
-        return True
-    return False
+    prov = str(provider or "").strip().lower()
+    url = str(base_url or "").strip().lower()
+    if prov == "openrouter" or "openrouter.ai" in url:
+        return mid == "openrouter/free" or mid.endswith(":free")
+    return mid == "openrouter/free" or mid.endswith(":free") or bool(_FREE_RE.search(mid))
+
+
+def is_upstream_model_allowed(
+    model_id: str,
+    *,
+    base_url: str = "",
+    provider: str = "",
+    free_only: bool = False,
+    is_model_allowed: Any = None,
+) -> bool:
+    """Return True when a model satisfies the upstream's predicate or free_only policy."""
+    if callable(is_model_allowed):
+        return bool(is_model_allowed(model_id))
+    if free_only:
+        return is_free_model(model_id, base_url=base_url, provider=provider)
+    return True
 
 
 def _hermes_home() -> Path:
@@ -153,11 +171,70 @@ def _normalize_groups(raw: Any) -> list[str]:
     return out
 
 
+def _lookup_provider_profile(
+    providers_mod: Any,
+    registered_profiles: list[Any],
+    *,
+    raw_name: str,
+    slug: str,
+    url: str,
+) -> Any:
+    """Find a matching registered ProviderProfile by slug, name, alias, or base_url."""
+    if providers_mod is not None:
+        get_profile = getattr(providers_mod, "get_provider_profile", None)
+        if callable(get_profile):
+            candidates: list[str] = []
+            for cand in (slug, raw_name.strip(), raw_name.strip().lower(), slug.replace("-", "_")):
+                if cand and cand not in candidates:
+                    candidates.append(cand)
+            for cand in candidates:
+                try:
+                    prof = get_profile(cand)
+                except Exception:
+                    prof = None
+                if prof is not None:
+                    prof_name = str(getattr(prof, "name", "") or "").strip()
+                    if _slugify(prof_name) not in ("smart_router", "smart-router"):
+                        return prof
+
+    cand_keys = {k for k in (slug, _slugify(raw_name), raw_name.strip().lower()) if k}
+    if cand_keys:
+        for prof in registered_profiles:
+            prof_name = str(getattr(prof, "name", "") or "").strip()
+            if not prof_name or _slugify(prof_name) in ("smart_router", "smart-router"):
+                continue
+            prof_keys = {_slugify(prof_name), prof_name.lower()}
+            display_name = str(getattr(prof, "display_name", "") or "").strip()
+            if display_name:
+                prof_keys.add(_slugify(display_name))
+                prof_keys.add(display_name.lower())
+            for alias in getattr(prof, "aliases", ()) or ():
+                alias_str = str(alias).strip()
+                if alias_str:
+                    prof_keys.add(_slugify(alias_str))
+                    prof_keys.add(alias_str.lower())
+            if cand_keys & prof_keys:
+                return prof
+
+    url_norm = url.strip().rstrip("/").lower()
+    if url_norm:
+        for prof in registered_profiles:
+            prof_name = str(getattr(prof, "name", "") or "").strip()
+            if not prof_name or _slugify(prof_name) in ("smart_router", "smart-router"):
+                continue
+            prof_url = str(getattr(prof, "base_url", "") or "").strip().rstrip("/").lower()
+            if prof_url and prof_url == url_norm:
+                return prof
+
+    return None
+
+
 def _apply_provider_settings(
     base: dict[str, Any],
     override: dict[str, Any],
     *,
     local_hosts: list[str],
+    prof: Any = None,
 ) -> Optional[dict[str, Any]]:
     merged = dict(base)
     if override:
@@ -203,7 +280,11 @@ def _apply_provider_settings(
         n_ctx_int = 0
 
     merged["is_local"] = is_local
-    merged["free_only"] = bool(merged.get("free_only", False))
+    merged["free_only"] = bool(merged.get("free_only")) or bool(getattr(prof, "free_only", False))
+    is_model_allowed = getattr(prof, "is_model_allowed", None)
+    if is_model_allowed is None:
+        is_model_allowed = merged.get("is_model_allowed")
+    merged["is_model_allowed"] = is_model_allowed
     merged["groups"] = groups
     merged["routing_group"] = ",".join(groups)
     merged["default_tier"] = default_tier
@@ -260,14 +341,21 @@ def get_configured_upstreams() -> list[dict[str, Any]]:
         by_url[key] = (raw_name or existing_name, merged)
 
     try:
-        from providers import list_providers  # type: ignore[import-not-found]
-
-        registered = list_providers()
+        import providers as _providers_mod  # type: ignore[import-not-found]
     except Exception:
-        registered = []
+        _providers_mod = None
 
-    iterable = registered.values() if isinstance(registered, dict) else (registered or ())
-    for prof in iterable:
+    registered: Any = []
+    if _providers_mod is not None:
+        list_fn = getattr(_providers_mod, "list_providers", None)
+        if callable(list_fn):
+            try:
+                registered = list_fn()
+            except Exception:
+                registered = []
+
+    registered_profiles = list(registered.values()) if isinstance(registered, dict) else list(registered or ())
+    for prof in registered_profiles:
         prof_name = str(getattr(prof, "name", "") or "").strip()
         if not prof_name or _slugify(prof_name) in ("smart_router", "smart-router"):
             continue
@@ -296,6 +384,7 @@ def get_configured_upstreams() -> list[dict[str, Any]]:
             "name": slug,
             "base_url": url,
             "api_key_env": active_env,
+            "_prof": prof,
         }
         if display_name and display_name != prof_name:
             entry["_alt_name"] = display_name
@@ -304,10 +393,19 @@ def get_configured_upstreams() -> list[dict[str, Any]]:
     upstreams: list[dict[str, Any]] = []
     for key, (raw_name, entry) in by_url.items():
         alt_name = str(entry.pop("_alt_name", "") or "")
+        prof = entry.pop("_prof", None)
+        if prof is None:
+            prof = _lookup_provider_profile(
+                _providers_mod,
+                registered_profiles,
+                raw_name=raw_name,
+                slug=entry["name"],
+                url=entry["base_url"],
+            )
         ov = _find_override(overrides, raw_name=raw_name, slug=entry["name"], url=entry["base_url"])
         if not ov and alt_name:
             ov = _find_override(overrides, raw_name=alt_name, slug=_slugify(alt_name), url=entry["base_url"])
-        resolved = _apply_provider_settings(entry, ov, local_hosts=local_hosts)
+        resolved = _apply_provider_settings(entry, ov, local_hosts=local_hosts, prof=prof)
         if resolved is not None:
             upstreams.append(resolved)
     return upstreams
@@ -390,6 +488,7 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
     default_tier = str(upstream.get("default_tier") or ("local-balanced" if is_local else "cloud-balanced"))
     default_n_ctx = int(upstream.get("default_n_ctx") or 0)
     free_only = bool(upstream.get("free_only", False))
+    is_model_allowed = upstream.get("is_model_allowed")
 
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -403,7 +502,13 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
             mid = str(entry.get("id") or "").strip()
             if not mid or mid in seen_ids:
                 continue
-            if free_only and not is_free_model(mid, base_url=base_url, provider=provider):
+            if not is_upstream_model_allowed(
+                mid,
+                base_url=base_url,
+                provider=provider,
+                free_only=free_only,
+                is_model_allowed=is_model_allowed,
+            ):
                 continue
             seen_ids.add(mid)
             tier, cost_prior = classify_model_prior(
@@ -437,7 +542,13 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
             mid = str(entry.get("id") or entry.get("model") or entry.get("name") or "").strip()
             if not mid or mid in seen_ids:
                 continue
-            if free_only and not is_free_model(mid, base_url=base_url, provider=provider):
+            if not is_upstream_model_allowed(
+                mid,
+                base_url=base_url,
+                provider=provider,
+                free_only=free_only,
+                is_model_allowed=is_model_allowed,
+            ):
                 continue
             seen_ids.add(mid)
             tier, cost_prior = classify_model_prior(

@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 import httpx
 
-from .discovery import ModelDiscovery, get_configured_upstreams, is_free_model
+from .discovery import ModelDiscovery, get_configured_upstreams, is_free_model, is_upstream_model_allowed
 from .store import RouterStore
 
 logger = logging.getLogger(__name__)
@@ -163,6 +163,29 @@ class SmartRouter:
         self.store = store
         self.discovery = discovery
 
+    def _is_model_allowed(
+        self,
+        m: dict[str, Any],
+        *,
+        upstream_policies: Optional[dict[str, dict[str, Any]]] = None,
+        free_only_providers: Optional[set[str]] = None,
+    ) -> bool:
+        prov = str(m.get("provider") or "").strip().lower()
+        mid = str(m.get("model_id") or "")
+        base_url = str(m.get("base_url") or "")
+        up = (upstream_policies or {}).get(prov)
+        if up is not None:
+            return is_upstream_model_allowed(
+                mid,
+                base_url=base_url,
+                provider=prov,
+                free_only=bool(up.get("free_only", False)),
+                is_model_allowed=up.get("is_model_allowed"),
+            )
+        if free_only_providers and prov in free_only_providers:
+            return is_free_model(mid, base_url=base_url, provider=prov)
+        return True
+
     def _is_eligible(
         self,
         m: dict[str, Any],
@@ -173,13 +196,17 @@ class SmartRouter:
         require_cloud: bool,
         required_group: Optional[str] = None,
         free_only_providers: Optional[set[str]] = None,
+        upstream_policies: Optional[dict[str, dict[str, Any]]] = None,
         relax_limits: bool = False,
     ) -> bool:
         if float(m.get("cooldown_until") or 0.0) > now:
             return False
-        if free_only_providers and str(m.get("provider") or "").strip().lower() in free_only_providers:
-            if not is_free_model(str(m.get("model_id") or ""), base_url=str(m.get("base_url") or ""), provider=str(m.get("provider") or "")):
-                return False
+        if not self._is_model_allowed(
+            m,
+            upstream_policies=upstream_policies,
+            free_only_providers=free_only_providers,
+        ):
+            return False
         m_groups = _model_groups(m)
         if required_group and required_group not in m_groups:
             return False
@@ -219,10 +246,10 @@ class SmartRouter:
     ) -> tuple[list[dict[str, Any]], str]:
         """Return ordered list of candidate models and detected task_type."""
         pool = self.discovery.refresh_if_needed()
-        free_only_providers = {
-            str(up["name"]).strip().lower()
+        upstream_policies = {
+            str(up["name"]).strip().lower(): up
             for up in get_configured_upstreams()
-            if up.get("free_only")
+            if up.get("name")
         }
         now = time.time()
         est_tokens = _estimate_tokens(messages, tools)
@@ -247,11 +274,7 @@ class SmartRouter:
             for m in pool:
                 full = f"{m['provider']}/{m['model_id']}"
                 if (req == full or req == m["model_id"]) and (m["provider"], m["model_id"]) not in exclude:
-                    if str(m.get("provider") or "").strip().lower() in free_only_providers and not is_free_model(
-                        str(m.get("model_id") or ""),
-                        base_url=str(m.get("base_url") or ""),
-                        provider=str(m.get("provider") or ""),
-                    ):
+                    if not self._is_model_allowed(m, upstream_policies=upstream_policies):
                         continue
                     if float(m.get("cooldown_until") or 0.0) <= now:
                         exact.append(m)
@@ -277,7 +300,7 @@ class SmartRouter:
                 require_local=require_local,
                 require_cloud=require_cloud,
                 required_group=required_group,
-                free_only_providers=free_only_providers,
+                upstream_policies=upstream_policies,
             )
         ]
 
@@ -294,7 +317,7 @@ class SmartRouter:
                     require_local=require_local,
                     require_cloud=require_cloud,
                     required_group=required_group,
-                    free_only_providers=free_only_providers,
+                    upstream_policies=upstream_policies,
                     relax_limits=True,
                 )
             ]

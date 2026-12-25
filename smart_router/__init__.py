@@ -10,8 +10,8 @@ from providers import register_provider
 from providers.base import ProviderProfile
 
 from .client import SmartRouterClient
-from .discovery import ModelDiscovery, get_configured_groups
-from .router import VIRTUAL_MODELS, SmartRouter
+from .discovery import ModelDiscovery
+from .router import SmartRouter
 from .store import RouterStore
 
 logger = logging.getLogger(__name__)
@@ -32,15 +32,15 @@ def get_shared_components() -> tuple[RouterStore, ModelDiscovery, SmartRouter]:
         return _SHARED_STORE, _SHARED_DISCOVERY, _SHARED_ROUTER  # type: ignore[return-value]
 
 
+PICKER_VIRTUAL_MODELS = ("auto", "local", "cloud")
+
+
 def _picker_catalog(force_refresh: bool = False) -> list[str]:
     _, discovery, _ = get_shared_components()
-    # Keep discovery DB warm in the background, and expose every virtual model plus custom groups.
+    # Keep discovery DB warm in the background, but expose only the 3 top-level smart modes in the picker;
+    # individual providers/models appear under their own native/custom_providers/Local entries.
     discovery.refresh_if_needed(force=bool(force_refresh))
-    items = list(VIRTUAL_MODELS)
-    for group in get_configured_groups():
-        if group not in items:
-            items.append(group)
-    return items
+    return list(PICKER_VIRTUAL_MODELS)
 
 
 class SmartRouterProfile(ProviderProfile):
@@ -87,7 +87,7 @@ register_provider(
         base_url="smart-router://local",
         supports_health_check=False,
         default_aux_model="local-fast",
-        static_models=VIRTUAL_MODELS,
+        static_models=PICKER_VIRTUAL_MODELS,
         picker_catalog=_picker_catalog,
         relay_aware_catalog=True,
     )

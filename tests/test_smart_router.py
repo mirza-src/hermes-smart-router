@@ -23,19 +23,22 @@ if "smart_router" not in sys.modules:
     sys.modules["smart_router"] = _pkg
 
 from smart_router.client import SmartRouterClient
-from smart_router.discovery import classify_model_prior, get_configured_upstreams
-from smart_router.router import SmartRouter, classify_task
+from smart_router.discovery import classify_model_prior, get_configured_upstreams, is_free_model
+from smart_router.router import VIRTUAL_MODELS, SmartRouter, classify_task
 from smart_router.store import RouterStore
 
 
 class SmartRouterFixTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
+        self._hermes_home_patch = patch.dict(os.environ, {"HERMES_HOME": self.tmpdir.name}, clear=False)
+        self._hermes_home_patch.start()
         self.db_path = Path(self.tmpdir.name) / "test_router.db"
         self.store = RouterStore(self.db_path)
 
     def tearDown(self) -> None:
         self.store._conn.close()
+        self._hermes_home_patch.stop()
         self.tmpdir.cleanup()
 
     def _make_router(self) -> SmartRouter:
@@ -442,6 +445,163 @@ class SmartRouterFixTests(unittest.TestCase):
         self.assertNotIn("smart_router", by_name)
         self.assertNotIn("anthropic", by_name)
         self.assertNotIn("unconfigured_cloud", by_name)
+
+    def test_picker_catalog_and_static_models_only_expose_auto_local_cloud(self) -> None:
+        import importlib.util
+
+        registered_profiles: list[Any] = []
+        fake_providers = types.ModuleType("providers")
+        fake_providers_base = types.ModuleType("providers.base")
+
+        class _FakeProviderProfile:
+            def __init__(self, **kwargs: Any) -> None:
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+
+        fake_providers_base.ProviderProfile = _FakeProviderProfile  # type: ignore[attr-defined]
+        fake_providers.register_provider = lambda prof: registered_profiles.append(prof)  # type: ignore[attr-defined]
+        fake_providers.base = fake_providers_base  # type: ignore[attr-defined]
+
+        spec = importlib.util.spec_from_file_location("smart_router.__init__", str(ROUTER_DIR / "__init__.py"))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        mod.__package__ = "smart_router"
+
+        with patch.dict(
+            sys.modules,
+            {"providers": fake_providers, "providers.base": fake_providers_base},
+        ):
+            spec.loader.exec_module(mod)
+
+        self.assertEqual(mod.PICKER_VIRTUAL_MODELS, ("auto", "local", "cloud"))
+        self.assertEqual(len(registered_profiles), 1)
+        prof = registered_profiles[0]
+        self.assertEqual(prof.static_models, ("auto", "local", "cloud"))
+
+        fake_discovery = MagicMock()
+        with patch.object(mod, "get_shared_components", return_value=(self.store, fake_discovery, MagicMock())):
+            self.assertEqual(mod._picker_catalog(force_refresh=True), ["auto", "local", "cloud"])
+            fake_discovery.refresh_if_needed.assert_called_once_with(force=True)
+            self.assertEqual(prof.fetch_models(), ["auto", "local", "cloud"])
+
+        # Internal virtual modes like auto-private remain supported in router.py
+        self.assertIn("auto-private", VIRTUAL_MODELS)
+        self._seed_local_and_cloud()
+        router = self._make_router()
+        with patch.dict(os.environ, {"GROQ_API_KEY": "gsk-test", "OPENROUTER_API_KEY": "or-test"}, clear=False):
+            cands, _ = router.select_candidates(
+                requested_model="auto-private",
+                messages=[{"role": "user", "content": "hello"}],
+                session_id="sess-auto-priv",
+            )
+            self.assertTrue(cands)
+            self.assertTrue(all(c["is_local"] for c in cands))
+
+    def test_explicit_smart_router_providers_inherit_profile_free_only_and_is_model_allowed(self) -> None:
+        allowed_fn = lambda mid: mid == "openrouter/free" or mid.endswith(":free")  # noqa: E731
+        or_profile = SimpleNamespace(
+            name="openrouter",
+            display_name="OpenRouter (Free Only)",
+            base_url="https://openrouter.ai/api/v1",
+            api_mode="chat_completions",
+            ambient_credentials=False,
+            env_vars=("OPENROUTER_API_KEY",),
+            free_only=True,
+            is_model_allowed=allowed_fn,
+        )
+        custom_pred_profile = SimpleNamespace(
+            name="custom_pred",
+            display_name="Custom Pred",
+            base_url="https://custom.example.com/v1",
+            api_mode="chat_completions",
+            ambient_credentials=False,
+            env_vars=("CUSTOM_PRED_KEY",),
+            free_only=False,
+            is_model_allowed=lambda mid: mid.startswith("allowed/"),
+        )
+        fake_providers = types.ModuleType("providers")
+        fake_providers.list_providers = lambda: [or_profile, custom_pred_profile]  # type: ignore[attr-defined]
+        fake_providers.get_provider_profile = lambda name: or_profile if name == "openrouter" else None  # type: ignore[attr-defined]
+
+        cfg = {
+            "smart_router": {
+                "providers": [
+                    {
+                        "name": "OpenRouter",
+                        "base_url": "https://openrouter.ai/api/v1",
+                        "api_key_env": "OPENROUTER_API_KEY",
+                    },
+                    {
+                        "name": "Custom Alias",
+                        "base_url": "https://custom.example.com/v1",
+                        "api_key_env": "CUSTOM_PRED_KEY",
+                    },
+                ]
+            }
+        }
+        with (
+            patch.dict(sys.modules, {"providers": fake_providers}),
+            patch("smart_router.discovery._load_hermes_config", return_value=cfg),
+        ):
+            upstreams = get_configured_upstreams()
+
+        by_name = {u["name"]: u for u in upstreams}
+        self.assertTrue(by_name["openrouter"]["free_only"])
+        self.assertIs(by_name["openrouter"]["is_model_allowed"], allowed_fn)
+        # Matched via list_providers base_url even when get_provider_profile returned None
+        self.assertFalse(by_name["custom-alias"]["free_only"])
+        self.assertTrue(callable(by_name["custom-alias"]["is_model_allowed"]))
+
+        # Router honors is_model_allowed from upstream config
+        self.store.upsert_discovered_models(
+            [
+                {
+                    "provider": "custom-alias",
+                    "model_id": "allowed/fast",
+                    "base_url": "https://custom.example.com/v1",
+                    "api_key_env": "CUSTOM_PRED_KEY",
+                    "is_local": False,
+                    "tier": "cloud-fast",
+                    "n_ctx": 65536,
+                    "cost_prior": 0.2,
+                },
+                {
+                    "provider": "custom-alias",
+                    "model_id": "blocked/cheap",
+                    "base_url": "https://custom.example.com/v1",
+                    "api_key_env": "CUSTOM_PRED_KEY",
+                    "is_local": False,
+                    "tier": "cloud-fast",
+                    "n_ctx": 65536,
+                    "cost_prior": 0.1,
+                },
+            ]
+        )
+        router = self._make_router()
+        with (
+            patch.dict(os.environ, {"CUSTOM_PRED_KEY": "test-key"}, clear=False),
+            patch("smart_router.router.get_configured_upstreams", return_value=upstreams),
+            patch("smart_router.router.random.random", return_value=0.99),
+        ):
+            cloud_cands, _ = router.select_candidates(
+                requested_model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            self.assertEqual([c["model_id"] for c in cloud_cands], ["allowed/fast"])
+
+            explicit_blocked, _ = router.select_candidates(
+                requested_model="custom-alias/blocked/cheap",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            self.assertEqual(explicit_blocked, [])
+
+    def test_is_free_model_openrouter_strict_matching(self) -> None:
+        self.assertTrue(is_free_model("openrouter/free", provider="openrouter"))
+        self.assertTrue(is_free_model("google/gemma-3-27b-it:free", provider="openrouter"))
+        self.assertTrue(is_free_model("z-ai/glm-5.3:free", base_url="https://openrouter.ai/api/v1"))
+        self.assertFalse(is_free_model("google/gemini-flash-free", provider="openrouter"))
+        self.assertFalse(is_free_model("openrouter/auto", provider="openrouter"))
+        self.assertFalse(is_free_model("vendor/model:free-v2", base_url="https://openrouter.ai/api/v1"))
 
 
 if __name__ == "__main__":
