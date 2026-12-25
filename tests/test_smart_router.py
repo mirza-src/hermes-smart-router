@@ -923,6 +923,254 @@ class SmartRouterFixTests(unittest.TestCase):
             )
             self.assertEqual(len(cands_fallback), 2)
 
+    def test_metadata_driven_non_chat_filtering(self) -> None:
+        payload = {
+            "data": [
+                # Filtered: output_modalities without text
+                {"id": "vendor/image-gen:free", "architecture": {"output_modalities": ["image"]}},
+                {"id": "vendor/audio-tts:free", "architecture": {"output_modalities": ["audio", "waveform"]}},
+                # Filtered: endpoints without /chat/completions
+                {"id": "vendor/embed-only:free", "endpoints": ["/v1/embeddings", "/v1/rerank"]},
+                # Filtered: tool-only supported_parameters
+                {"id": "scaledown/toolcall:free", "supported_parameters": ["tools", "tool_choice"]},
+                {"id": "vendor/tools-only:free", "supported_parameters": ["TOOLS"]},
+                # Kept: normal models and empty/missing metadata
+                {"id": "vendor/chat-basic:free"},
+                {"id": "vendor/chat-empty-meta:free", "architecture": {"output_modalities": []}, "endpoints": [], "supported_parameters": []},
+                {"id": "vendor/chat-multimodal:free", "architecture": {"output_modalities": ["TEXT", "image"]}},
+                {"id": "vendor/chat-endpoint:free", "endpoints": ["/v1/completions", "/api/v1/CHAT/COMPLETIONS"]},
+                {"id": "vendor/chat-params:free", "supported_parameters": ["tools", "tool_choice", "temperature"]},
+                {"id": "vendor/chat-max-tokens:free", "supported_parameters": ["max_tokens"]},
+            ],
+            "models": [
+                {"name": "ollama/embed-only", "architecture": {"output_modalities": ["embedding"]}},
+                {"name": "ollama/chat-ok", "architecture": {"output_modalities": ["text"]}},
+            ],
+        }
+        parsed = _parse_models_payload(
+            payload,
+            {"name": "openrouter", "base_url": "https://openrouter.ai/api/v1", "is_local": False},
+        )
+        ids = [m["model_id"] for m in parsed]
+        self.assertEqual(
+            ids,
+            [
+                "vendor/chat-basic:free",
+                "vendor/chat-empty-meta:free",
+                "vendor/chat-multimodal:free",
+                "vendor/chat-endpoint:free",
+                "vendor/chat-params:free",
+                "vendor/chat-max-tokens:free",
+                "ollama/chat-ok",
+            ],
+        )
+
+    def test_exclude_models_global_per_provider_regex_and_invalid_fallback(self) -> None:
+        cfg = {
+            "custom_providers": [
+                {"name": "Local Node", "base_url": "http://127.0.0.1:8080/v1"},
+            ],
+            "smart_router": {
+                "exclude_models": [r"guard$", r"whisper"],
+                "providers": [
+                    {
+                        "name": "OpenRouter",
+                        "base_url": "https://openrouter.ai/api/v1",
+                        "api_key_env": "OPENROUTER_API_KEY",
+                        "exclude_models": [r"^scaledown/"],
+                    },
+                ],
+                "overrides": {
+                    "OpenRouter": {"exclude_models": [r"preview-\d+"]},
+                    "Local Node": {"exclude_models": [r"embed"]},
+                },
+            },
+        }
+        with (
+            patch.dict(sys.modules, {"providers": None}),
+            patch("smart_router.discovery._load_hermes_config", return_value=cfg),
+        ):
+            upstreams = get_configured_upstreams()
+
+        by_name = {u["name"]: u for u in upstreams}
+        self.assertEqual(by_name["local-node"]["exclude_models"], [r"guard$", r"whisper", r"embed"])
+        self.assertEqual(
+            by_name["openrouter"]["exclude_models"],
+            [r"guard$", r"whisper", r"^scaledown/", r"preview-\d+"],
+        )
+
+        # Seed a stale excluded model so we verify refresh pruning clears it
+        self.store.upsert_discovered_models(
+            [
+                {
+                    "provider": "openrouter",
+                    "model_id": "scaledown/old-tool:free",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "is_local": False,
+                    "tier": "cloud-balanced",
+                    "n_ctx": 65536,
+                    "cost_prior": 0.1,
+                }
+            ]
+        )
+
+        or_up = dict(by_name["openrouter"])
+        or_up["exclude_models"] = [*or_up["exclude_models"], "[broken"]
+        payload = {
+            "data": [
+                {"id": "vendor/Llama-Guard"},
+                {"id": "openai/whisper-large"},
+                {"id": "scaledown/old-tool:free"},
+                {"id": "vendor/model-preview-05"},
+                {"id": "vendor/[BROKEN-model:free"},
+                {"id": "vendor/keep-me:free"},
+            ]
+        }
+        with self.assertLogs("smart_router.discovery", level="WARNING") as cm:
+            parsed = _parse_models_payload(payload, or_up)
+
+        self.assertEqual([m["model_id"] for m in parsed], ["vendor/keep-me:free"])
+        self.assertTrue(any("[broken" in msg for msg in cm.output))
+        self.assertEqual(sum("[broken" in msg for msg in cm.output), 1)
+
+        # Upserting refreshed discovery output prunes the stale excluded model
+        self.store.upsert_discovered_models(parsed)
+        self.assertEqual([m["model_id"] for m in self.store.list_models()], ["vendor/keep-me:free"])
+
+    def test_sticky_session_invalidated_on_thinking_mode_toggle(self) -> None:
+        import sqlite3
+
+        # Verify ALTER TABLE migration for existing session_sticky table without reasoning_disabled
+        legacy_db = Path(self.tmpdir.name) / "legacy_sticky.db"
+        conn = sqlite3.connect(str(legacy_db))
+        conn.execute(
+            """
+            CREATE TABLE session_sticky (
+                session_id TEXT PRIMARY KEY,
+                task_type TEXT NOT NULL DEFAULT 'BALANCED',
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                consecutive_tool_failures INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0.0
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = RouterStore(legacy_db)
+        try:
+            sticky_cols = {row[1] for row in migrated._conn.execute("PRAGMA table_info(session_sticky)").fetchall()}
+            self.assertIn("reasoning_disabled", sticky_cols)
+        finally:
+            migrated._conn.close()
+
+        self.store.upsert_discovered_models(
+            [
+                {
+                    "provider": "openrouter",
+                    "model_id": "vendor/default-best:free",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "api_key_env": "OPENROUTER_API_KEY",
+                    "is_local": False,
+                    "tier": "cloud-fast",
+                    "n_ctx": 128000,
+                    "cost_prior": 0.1,
+                },
+                {
+                    "provider": "openrouter",
+                    "model_id": "vendor/pinned-other:free",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "api_key_env": "OPENROUTER_API_KEY",
+                    "is_local": False,
+                    "tier": "cloud-fast",
+                    "n_ctx": 128000,
+                    "cost_prior": 0.5,
+                },
+            ]
+        )
+        router = self._make_router()
+        client = SmartRouterClient(store=self.store, router=router, session_id="sess-think")
+        ok_resp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        )
+        mock_upstream = MagicMock()
+        mock_upstream.chat.completions.create.return_value = ok_resp
+
+        with (
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-k"}, clear=False),
+            patch.object(client, "_get_upstream_client", return_value=mock_upstream),
+            patch("smart_router.client._lookup_upstream_profile", return_value=None),
+            patch("smart_router.client._query_reasoning_caps", return_value=None),
+            patch("smart_router.router.random.random", return_value=0.99),
+        ):
+            # Pin vendor/pinned-other:free with reasoning_disabled=False
+            self.store.set_sticky_model(
+                "sess-think",
+                "EASY",
+                "openrouter",
+                "vendor/pinned-other:free",
+                requested_model="cloud",
+                reasoning_disabled=False,
+            )
+            self.assertEqual(self.store.get_sticky_model("sess-think", "cloud")["reasoning_disabled"], 0)
+
+            # Same mode (False) honors sticky pin
+            cands_same_on, _ = router.select_candidates(
+                requested_model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+                session_id="sess-think",
+                reasoning_disabled=False,
+            )
+            self.assertEqual(cands_same_on[0]["model_id"], "vendor/pinned-other:free")
+
+            # Toggle False -> True invalidates sticky pin and re-routes to default best
+            cands_flip_off, _ = router.select_candidates(
+                requested_model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+                session_id="sess-think",
+                reasoning_disabled=True,
+            )
+            self.assertEqual(cands_flip_off[0]["model_id"], "vendor/default-best:free")
+
+            # Client dispatch with reasoning_disabled=True persists reasoning_disabled=1
+            client.chat.completions.create(
+                model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+                **{INTERNAL_REASONING_KW: {"enabled": False}},
+            )
+            sticky_off = self.store.get_sticky_model("sess-think", "cloud")
+            self.assertEqual(sticky_off["model_id"], "vendor/default-best:free")
+            self.assertEqual(sticky_off["reasoning_disabled"], 1)
+
+            # Pin vendor/pinned-other:free with reasoning_disabled=True and test True -> False flip
+            self.store.set_sticky_model(
+                "sess-think",
+                "EASY",
+                "openrouter",
+                "vendor/pinned-other:free",
+                requested_model="cloud",
+                reasoning_disabled=True,
+            )
+            self.assertEqual(self.store.get_sticky_model("sess-think", "cloud")["reasoning_disabled"], 1)
+
+            cands_same_off, _ = router.select_candidates(
+                requested_model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+                session_id="sess-think",
+                reasoning_disabled=True,
+            )
+            self.assertEqual(cands_same_off[0]["model_id"], "vendor/pinned-other:free")
+
+            cands_flip_on, _ = router.select_candidates(
+                requested_model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+                session_id="sess-think",
+                reasoning_disabled=False,
+            )
+            self.assertEqual(cands_flip_on[0]["model_id"], "vendor/default-best:free")
+
 
 if __name__ == "__main__":
     unittest.main()

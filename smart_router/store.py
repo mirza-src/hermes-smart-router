@@ -108,6 +108,7 @@ class RouterStore:
                 provider TEXT NOT NULL,
                 model_id TEXT NOT NULL,
                 consecutive_tool_failures INTEGER NOT NULL DEFAULT 0,
+                reasoning_disabled INTEGER NOT NULL DEFAULT 0,
                 updated_at REAL NOT NULL DEFAULT 0.0
             );
             """
@@ -118,6 +119,9 @@ class RouterStore:
             self._conn.execute("ALTER TABLE models ADD COLUMN routing_group TEXT NOT NULL DEFAULT ''")
         if "reasoning_mandatory" not in cols:
             self._conn.execute("ALTER TABLE models ADD COLUMN reasoning_mandatory INTEGER NOT NULL DEFAULT 0")
+        sticky_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(session_sticky)").fetchall()}
+        if "reasoning_disabled" not in sticky_cols:
+            self._conn.execute("ALTER TABLE session_sticky ADD COLUMN reasoning_disabled INTEGER NOT NULL DEFAULT 0")
         self._conn.commit()
 
     def upsert_discovered_models(self, models: list[dict[str, Any]]) -> None:
@@ -379,6 +383,7 @@ class RouterStore:
         *,
         requested_model: str = "",
         consecutive_tool_failures: int = 0,
+        reasoning_disabled: bool = False,
     ) -> None:
         scope_key = _sticky_scope_key(session_id, requested_model)
         if not scope_key:
@@ -387,16 +392,28 @@ class RouterStore:
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO session_sticky (session_id, task_type, provider, model_id, consecutive_tool_failures, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO session_sticky (
+                    session_id, task_type, provider, model_id,
+                    consecutive_tool_failures, reasoning_disabled, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     task_type = excluded.task_type,
                     provider = excluded.provider,
                     model_id = excluded.model_id,
                     consecutive_tool_failures = excluded.consecutive_tool_failures,
+                    reasoning_disabled = excluded.reasoning_disabled,
                     updated_at = excluded.updated_at
                 """,
-                (scope_key, task_type, provider, model_id, int(consecutive_tool_failures), now),
+                (
+                    scope_key,
+                    task_type,
+                    provider,
+                    model_id,
+                    int(consecutive_tool_failures),
+                    1 if reasoning_disabled else 0,
+                    now,
+                ),
             )
             self._conn.commit()
 

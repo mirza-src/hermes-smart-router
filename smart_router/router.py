@@ -350,10 +350,14 @@ class SmartRouter:
 
         target_rank = TIER_RANK.get(target_tier, 3)
 
-        # Check session-sticky model first (scoped by requested model to avoid cross-mode stickiness)
+        # Check session-sticky model first (scoped by requested model and thinking mode)
         sticky = self.store.get_sticky_model(session_id, req.lower()) if session_id else None
         sticky_key: Optional[tuple[str, str]] = None
-        if sticky and int(sticky.get("consecutive_tool_failures") or 0) < 2:
+        if (
+            sticky
+            and int(sticky.get("consecutive_tool_failures") or 0) < 2
+            and bool(sticky.get("reasoning_disabled", 0)) == bool(reasoning_disabled)
+        ):
             s_key = (sticky["provider"], sticky["model_id"])
             if any((m["provider"], m["model_id"]) == s_key for m in eligible):
                 sticky_key = s_key

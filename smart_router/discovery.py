@@ -31,6 +31,81 @@ _DEEP_RE = re.compile(r"(opus|pro|ultra|deep|neon|carbon|70b|72b|120b|405b|550b|
 _FREE_RE = re.compile(r"(:free|-free$)", re.IGNORECASE)
 
 
+_TOOL_ONLY_PARAMS = frozenset({"tools", "tool_choice"})
+
+
+def _normalize_patterns(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        pat = str(item).strip()
+        if pat and pat not in seen:
+            seen.add(pat)
+            out.append(pat)
+    return out
+
+
+def _compile_exclude_patterns(patterns: Any) -> list[tuple[str, Optional[re.Pattern[str]]]]:
+    compiled: list[tuple[str, Optional[re.Pattern[str]]]] = []
+    for pat in _normalize_patterns(patterns):
+        try:
+            compiled.append((pat, re.compile(pat, re.IGNORECASE)))
+        except re.error as exc:
+            logger.warning("Invalid exclude_models regex %r (%s); falling back to substring match", pat, exc)
+            compiled.append((pat, None))
+    return compiled
+
+
+def _matches_exclude_patterns(model_id: str, compiled: list[tuple[str, Optional[re.Pattern[str]]]]) -> bool:
+    if not compiled:
+        return False
+    mid = str(model_id or "")
+    mid_low = mid.lower()
+    for pat, regex in compiled:
+        if regex is not None:
+            if regex.search(mid):
+                return True
+        elif pat.lower() in mid_low:
+            return True
+    return False
+
+
+def is_model_excluded(model_id: str, patterns: Any) -> bool:
+    """Return True if model_id matches any exclude_models regex (substring fallback on invalid regex)."""
+    return _matches_exclude_patterns(model_id, _compile_exclude_patterns(patterns))
+
+
+def _is_chat_capable_model(entry: dict[str, Any]) -> bool:
+    """Filter out non-chat models using structured catalog metadata when present."""
+    arch = entry.get("architecture")
+    if isinstance(arch, dict):
+        out_mods = arch.get("output_modalities")
+        if isinstance(out_mods, list) and out_mods:
+            if not any(str(m).strip().lower() == "text" for m in out_mods):
+                return False
+
+    endpoints = entry.get("endpoints")
+    if isinstance(endpoints, list) and endpoints:
+        if not any(str(ep).strip().lower().rstrip("/").endswith("/chat/completions") for ep in endpoints):
+            return False
+
+    supported_params = entry.get("supported_parameters")
+    if isinstance(supported_params, list) and supported_params:
+        params = {str(p).strip().lower() for p in supported_params}
+        if params <= _TOOL_ONLY_PARAMS:
+            return False
+
+    return True
+
+
 def is_free_model(model_id: str, *, base_url: str = "", provider: str = "") -> bool:
     """Return True if a model ID is explicitly free.
 
@@ -267,6 +342,7 @@ def _apply_provider_settings(
     *,
     local_hosts: list[str],
     prof: Any = None,
+    global_exclude_models: Optional[list[str]] = None,
 ) -> Optional[dict[str, Any]]:
     merged = dict(base)
     if override:
@@ -311,12 +387,22 @@ def _apply_provider_settings(
     except (TypeError, ValueError):
         n_ctx_int = 0
 
+    combined_excludes: list[str] = []
+    for pat in (
+        *_normalize_patterns(global_exclude_models),
+        *_normalize_patterns(base.get("exclude_models")),
+        *(_normalize_patterns(override.get("exclude_models")) if override else []),
+    ):
+        if pat not in combined_excludes:
+            combined_excludes.append(pat)
+
     merged["is_local"] = is_local
     merged["free_only"] = bool(merged.get("free_only")) or bool(getattr(prof, "free_only", False))
     is_model_allowed = getattr(prof, "is_model_allowed", None)
     if is_model_allowed is None:
         is_model_allowed = merged.get("is_model_allowed")
     merged["is_model_allowed"] = is_model_allowed
+    merged["exclude_models"] = combined_excludes
     merged["groups"] = groups
     merged["routing_group"] = ",".join(groups)
     merged["default_tier"] = default_tier
@@ -334,6 +420,7 @@ def get_configured_upstreams() -> list[dict[str, Any]]:
     data = _load_hermes_config()
     sr_cfg = data.get("smart_router") or {}
     local_hosts = [str(h) for h in (sr_cfg.get("local_hosts") or []) if h]
+    global_exclude_models = _normalize_patterns(sr_cfg.get("exclude_models"))
     overrides = sr_cfg.get("overrides") if isinstance(sr_cfg.get("overrides"), dict) else {}
 
     by_url: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -437,7 +524,13 @@ def get_configured_upstreams() -> list[dict[str, Any]]:
         ov = _find_override(overrides, raw_name=raw_name, slug=entry["name"], url=entry["base_url"])
         if not ov and alt_name:
             ov = _find_override(overrides, raw_name=alt_name, slug=_slugify(alt_name), url=entry["base_url"])
-        resolved = _apply_provider_settings(entry, ov, local_hosts=local_hosts, prof=prof)
+        resolved = _apply_provider_settings(
+            entry,
+            ov,
+            local_hosts=local_hosts,
+            prof=prof,
+            global_exclude_models=global_exclude_models,
+        )
         if resolved is not None:
             upstreams.append(resolved)
     return upstreams
@@ -521,6 +614,7 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
     default_n_ctx = int(upstream.get("default_n_ctx") or 0)
     free_only = bool(upstream.get("free_only", False))
     is_model_allowed = upstream.get("is_model_allowed")
+    compiled_excludes = _compile_exclude_patterns(upstream.get("exclude_models"))
 
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -533,6 +627,10 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
                 continue
             mid = str(entry.get("id") or "").strip()
             if not mid or mid in seen_ids:
+                continue
+            if not _is_chat_capable_model(entry):
+                continue
+            if _matches_exclude_patterns(mid, compiled_excludes):
                 continue
             if not is_upstream_model_allowed(
                 mid,
@@ -575,6 +673,10 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
                 continue
             mid = str(entry.get("id") or entry.get("model") or entry.get("name") or "").strip()
             if not mid or mid in seen_ids:
+                continue
+            if not _is_chat_capable_model(entry):
+                continue
+            if _matches_exclude_patterns(mid, compiled_excludes):
                 continue
             if not is_upstream_model_allowed(
                 mid,

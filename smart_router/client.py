@@ -465,6 +465,7 @@ class SmartRouterClient:
                         model_id,
                         requested_model=requested_model,
                         consecutive_tool_failures=0,
+                        reasoning_disabled=reasoning_disabled,
                     )
 
                 if call_kwargs.get("stream"):
