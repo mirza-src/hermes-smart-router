@@ -219,6 +219,14 @@ class SmartRouterClient:
 
             call_kwargs = dict(kwargs)
             call_kwargs["model"] = model_id
+            # llama-server ignores OpenAI's reasoning_effort="none"; map it to
+            # chat_template_kwargs.enable_thinking=False for local endpoints.
+            if cand.get("is_local") and call_kwargs.get("reasoning_effort") == "none":
+                eb = dict(call_kwargs.get("extra_body") or {})
+                ctk = dict(eb.get("chat_template_kwargs") or {})
+                ctk.setdefault("enable_thinking", False)
+                eb["chat_template_kwargs"] = ctk
+                call_kwargs["extra_body"] = eb
             if extra_headers:
                 call_kwargs["extra_headers"] = extra_headers
             else:
