@@ -10,6 +10,18 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+def _sticky_scope_key(session_id: str, requested_model: str = "") -> str:
+    """Build a session_sticky key scoped by (session_id, normalized requested_model)."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return ""
+    req = (requested_model or "").strip()
+    if req.startswith("smart_router/"):
+        req = req[len("smart_router/"):]
+    req_norm = req.strip().lower()
+    return f"{sid}::{req_norm}" if req_norm else sid
+
+
 def default_db_path() -> Path:
     hermes_home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
     return hermes_home / "smart_router.db"
@@ -303,14 +315,44 @@ class RouterStore:
             )
             self._conn.commit()
 
-    def get_sticky_model(self, session_id: str, *, ttl_seconds: float = 3600.0) -> Optional[dict[str, Any]]:
-        if not session_id:
+    def get_sticky_model(
+        self,
+        session_id: str,
+        requested_model: str = "",
+        *,
+        ttl_seconds: float = 3600.0,
+    ) -> Optional[dict[str, Any]]:
+        sid = (session_id or "").strip()
+        if not sid:
             return None
         cutoff = time.time() - ttl_seconds
         with self._lock:
+            if requested_model:
+                scope_key = _sticky_scope_key(sid, requested_model)
+                row = self._conn.execute(
+                    "SELECT * FROM session_sticky WHERE session_id = ? AND updated_at >= ?",
+                    (scope_key, cutoff),
+                ).fetchone()
+                if row is not None:
+                    return dict(row)
+                # Backward compatibility for unscoped sticky writes when querying 'auto'
+                if scope_key == f"{sid}::auto":
+                    row = self._conn.execute(
+                        "SELECT * FROM session_sticky WHERE session_id = ? AND updated_at >= ?",
+                        (sid, cutoff),
+                    ).fetchone()
+                    return dict(row) if row else None
+                return None
+
+            prefix = f"{sid}::"
             row = self._conn.execute(
-                "SELECT * FROM session_sticky WHERE session_id = ? AND updated_at >= ?",
-                (session_id, cutoff),
+                """
+                SELECT * FROM session_sticky
+                WHERE (session_id = ? OR substr(session_id, 1, ?) = ?) AND updated_at >= ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (sid, len(prefix), prefix, cutoff),
             ).fetchone()
             return dict(row) if row else None
 
@@ -321,9 +363,11 @@ class RouterStore:
         provider: str,
         model_id: str,
         *,
+        requested_model: str = "",
         consecutive_tool_failures: int = 0,
     ) -> None:
-        if not session_id:
+        scope_key = _sticky_scope_key(session_id, requested_model)
+        if not scope_key:
             return
         now = time.time()
         with self._lock:
@@ -338,11 +382,19 @@ class RouterStore:
                     consecutive_tool_failures = excluded.consecutive_tool_failures,
                     updated_at = excluded.updated_at
                 """,
-                (session_id, task_type, provider, model_id, int(consecutive_tool_failures), now),
+                (scope_key, task_type, provider, model_id, int(consecutive_tool_failures), now),
             )
             self._conn.commit()
 
-    def record_tool_failure(self, session_id: str, provider: str, model_id: str, *, failed: bool) -> int:
+    def record_tool_failure(
+        self,
+        session_id: str,
+        provider: str,
+        model_id: str,
+        *,
+        failed: bool,
+        requested_model: str = "",
+    ) -> int:
         """Update consecutive tool failures for a session; penalize model score if failed."""
         with self._lock:
             if failed:
@@ -355,13 +407,38 @@ class RouterStore:
                     """,
                     (provider, model_id),
                 )
-            if not session_id:
+            sid = (session_id or "").strip()
+            if not sid:
                 self._conn.commit()
                 return 1 if failed else 0
-            row = self._conn.execute(
-                "SELECT consecutive_tool_failures FROM session_sticky WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
+            if requested_model:
+                target_key = _sticky_scope_key(sid, requested_model)
+                row = self._conn.execute(
+                    "SELECT session_id, consecutive_tool_failures FROM session_sticky WHERE session_id = ?",
+                    (target_key,),
+                ).fetchone()
+            else:
+                prefix = f"{sid}::"
+                row = self._conn.execute(
+                    """
+                    SELECT session_id, consecutive_tool_failures FROM session_sticky
+                    WHERE (session_id = ? OR substr(session_id, 1, ?) = ?) AND provider = ? AND model_id = ?
+                    ORDER BY updated_at DESC
+                    LIMIT 1
+                    """,
+                    (sid, len(prefix), prefix, provider, model_id),
+                ).fetchone()
+                if row is None:
+                    row = self._conn.execute(
+                        """
+                        SELECT session_id, consecutive_tool_failures FROM session_sticky
+                        WHERE session_id = ? OR substr(session_id, 1, ?) = ?
+                        ORDER BY updated_at DESC
+                        LIMIT 1
+                        """,
+                        (sid, len(prefix), prefix),
+                    ).fetchone()
+                target_key = str(row["session_id"]) if row else sid
             cur = int(row["consecutive_tool_failures"]) if row else 0
             nxt = (cur + 1) if failed else 0
             self._conn.execute(
@@ -370,7 +447,7 @@ class RouterStore:
                 SET consecutive_tool_failures = ?, updated_at = ?
                 WHERE session_id = ?
                 """,
-                (nxt, time.time(), session_id),
+                (nxt, time.time(), target_key),
             )
             self._conn.commit()
             return nxt

@@ -23,7 +23,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_DISCOVERY_TTL_S = 600.0  # 10 minutes
 _TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
-_FAST_RE = re.compile(r"(flash|mini|haiku|nano|lite|8b|9b|7b|4b|3b|2b|1b|instant|fast)", re.IGNORECASE)
+_FAST_RE = re.compile(
+    r"(flash|mini|haiku|nano|lite|instant|fast|(?<![0-9a-zA-Z])(?:1b|2b|3b|4b|7b|8b|9b)(?![0-9a-zA-Z]))",
+    re.IGNORECASE,
+)
 _DEEP_RE = re.compile(r"(opus|pro|ultra|deep|neon|carbon|70b|72b|120b|405b|550b|r1|reasoning|o1|o3|o4)", re.IGNORECASE)
 _FREE_RE = re.compile(r"(:free|-free$)", re.IGNORECASE)
 
@@ -256,9 +259,54 @@ def get_configured_upstreams() -> list[dict[str, Any]]:
             merged["api_key_env"] = str(sp["key_env"]).strip()
         by_url[key] = (raw_name or existing_name, merged)
 
+    try:
+        from providers import list_providers  # type: ignore[import-not-found]
+
+        registered = list_providers()
+    except Exception:
+        registered = []
+
+    iterable = registered.values() if isinstance(registered, dict) else (registered or ())
+    for prof in iterable:
+        prof_name = str(getattr(prof, "name", "") or "").strip()
+        if not prof_name or _slugify(prof_name) in ("smart_router", "smart-router"):
+            continue
+        if str(getattr(prof, "api_mode", "") or "").strip() != "chat_completions":
+            continue
+        url = str(getattr(prof, "base_url", "") or "").strip().rstrip("/")
+        if not url:
+            continue
+        key = url.lower()
+        if key in by_url:
+            continue
+
+        display_name = str(getattr(prof, "display_name", "") or prof_name).strip()
+        slug = _slugify(prof_name)
+        ambient = bool(getattr(prof, "ambient_credentials", False))
+        env_vars = [str(v).strip() for v in (getattr(prof, "env_vars", ()) or ()) if str(v).strip()]
+        active_env = next((v for v in env_vars if os.environ.get(v, "").strip()), "")
+        ov_match = (
+            _find_override(overrides, raw_name=prof_name, slug=slug, url=url)
+            or _find_override(overrides, raw_name=display_name, slug=_slugify(display_name), url=url)
+        )
+        if not (ambient or active_env or ov_match):
+            continue
+
+        entry: dict[str, Any] = {
+            "name": slug,
+            "base_url": url,
+            "api_key_env": active_env,
+        }
+        if display_name and display_name != prof_name:
+            entry["_alt_name"] = display_name
+        by_url[key] = (prof_name, entry)
+
     upstreams: list[dict[str, Any]] = []
     for key, (raw_name, entry) in by_url.items():
+        alt_name = str(entry.pop("_alt_name", "") or "")
         ov = _find_override(overrides, raw_name=raw_name, slug=entry["name"], url=entry["base_url"])
+        if not ov and alt_name:
+            ov = _find_override(overrides, raw_name=alt_name, slug=_slugify(alt_name), url=entry["base_url"])
         resolved = _apply_provider_settings(entry, ov, local_hosts=local_hosts)
         if resolved is not None:
             upstreams.append(resolved)

@@ -131,7 +131,17 @@ class SmartRouterClient:
                         retry_after_s=retry_after,
                     )
                 if 200 <= response.status_code < 300:
-                    served = f"{prov}/{mid}"
+                    hdr_model = (
+                        str(headers.get("x-served-model") or "").strip()
+                        or str(headers.get("x-litellm-model-name") or "").strip()
+                    )
+                    node_name = str(headers.get("x-local-ai-node") or "").strip()
+                    if node_name:
+                        served = hdr_model if hdr_model.startswith(f"{node_name}/") else f"{node_name}/{mid}"
+                    elif "/" in hdr_model:
+                        served = hdr_model
+                    else:
+                        served = f"{prov}/{mid}"
                     self._client.emit_served_model(served, status_code=response.status_code)
                     if self._agent_ref is not None:
                         ag = self._agent_ref()
@@ -242,9 +252,16 @@ class SmartRouterClient:
             self._active_route_tls.current = (provider, model_id)
             try:
                 resp = upstream.chat.completions.create(**call_kwargs)
-                # Update sticky session immediately on successful dispatch
-                if session_id:
-                    self.store.set_sticky_model(session_id, task_type, provider, model_id, consecutive_tool_failures=0)
+                # Update sticky session immediately on successful dispatch (skip explicit overrides)
+                if session_id and task_type != "EXPLICIT":
+                    self.store.set_sticky_model(
+                        session_id,
+                        task_type,
+                        provider,
+                        model_id,
+                        requested_model=requested_model,
+                        consecutive_tool_failures=0,
+                    )
 
                 if call_kwargs.get("stream"):
                     return self._wrap_stream(

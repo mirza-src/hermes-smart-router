@@ -23,8 +23,7 @@ SECRET_RE = re.compile(
     r"|AKIA[0-9A-Z]{16}"
     r"|gh[pousr]_[A-Za-z0-9_]{20,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r"|\b[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|TOKEN)\s*=\s*\S+"
-    r"|\.ts\.net\b)",
+    r"|\b[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|TOKEN)\s*=\s*\S+)",
     re.IGNORECASE,
 )
 
@@ -116,7 +115,11 @@ def classify_task(
     """Return (complexity: EASY|BALANCED|DEEP, is_private: bool)."""
     user_text = _extract_last_user_text(messages)
     secret_hit = bool(SECRET_RE.search(user_text))
-    is_private = secret_hit or requested_model in ("auto-private", "local", "local-fast", "local-balanced", "local-deep")
+    is_private = (
+        False
+        if requested_model == "cloud"
+        else (secret_hit or requested_model in ("auto-private", "local", "local-fast", "local-balanced", "local-deep"))
+    )
 
     # Fast deterministic check for short/simple prompts vs tool-heavy/deep prompts
     if requested_model == "local-fast":
@@ -125,7 +128,7 @@ def classify_task(
         return ("DEEP", True)
 
     # Try local-fast classifier only on non-trivial turns without obvious tool-loop continuation
-    if len(messages or []) <= 4 and len(user_text) > 20:
+    if requested_model != "cloud" and len(messages or []) <= 4 and len(user_text) > 20:
         res = _classify_with_local_fast(user_text, candidates)
         if res is not None:
             comp, priv = res
@@ -170,6 +173,7 @@ class SmartRouter:
         require_cloud: bool,
         required_group: Optional[str] = None,
         free_only_providers: Optional[set[str]] = None,
+        relax_limits: bool = False,
     ) -> bool:
         if float(m.get("cooldown_until") or 0.0) > now:
             return False
@@ -187,6 +191,10 @@ class SmartRouter:
         key_env = str(m.get("api_key_env") or "").strip()
         if key_env and not m.get("is_local") and not os.environ.get(key_env, "").strip():
             return False
+        if relax_limits:
+            if int(m.get("n_ctx") or 32768) < est_tokens:
+                return False
+            return True
         # Pre-flight rate-limit header safety check
         rem_req = m.get("remaining_requests")
         if rem_req is not None and int(rem_req) <= 1:
@@ -247,8 +255,7 @@ class SmartRouter:
                         continue
                     if float(m.get("cooldown_until") or 0.0) <= now:
                         exact.append(m)
-            if exact:
-                return (exact, "EXPLICIT")
+            return (exact, "EXPLICIT")
 
         # 3. Virtual model / group routing
         task_type, is_private = classify_task(messages, tools=tools, candidates=pool, requested_model=req)
@@ -274,21 +281,21 @@ class SmartRouter:
             )
         ]
 
-        # If strict local/cloud filter yielded nothing, relax to any healthy model that fits context
+        # If strict limits yielded nothing, relax only rate-limit preflight and 15% context reserve
         if not eligible:
             eligible = [
                 m
                 for m in pool
                 if (m["provider"], m["model_id"]) not in exclude
-                and float(m.get("cooldown_until") or 0.0) <= now
-                and int(m.get("n_ctx") or 32768) >= est_tokens
-                and (
-                    str(m.get("provider") or "").strip().lower() not in free_only_providers
-                    or is_free_model(
-                        str(m.get("model_id") or ""),
-                        base_url=str(m.get("base_url") or ""),
-                        provider=str(m.get("provider") or ""),
-                    )
+                and self._is_eligible(
+                    m,
+                    est_tokens=est_tokens,
+                    now=now,
+                    require_local=require_local,
+                    require_cloud=require_cloud,
+                    required_group=required_group,
+                    free_only_providers=free_only_providers,
+                    relax_limits=True,
                 )
             ]
 
@@ -299,16 +306,21 @@ class SmartRouter:
         if req in ("local-fast", "local-balanced", "local-deep"):
             target_tier = req
         elif task_type == "EASY":
-            target_tier = "local-fast" if require_local else ("cloud-fast" if est_tokens > 4096 else "local-fast")
+            if require_cloud:
+                target_tier = "cloud-fast"
+            elif require_local:
+                target_tier = "local-fast"
+            else:
+                target_tier = "cloud-fast" if est_tokens > 4096 else "local-fast"
         elif task_type == "BALANCED":
-            target_tier = "local-balanced" if require_local else "local-balanced"
+            target_tier = "local-balanced" if require_local else "cloud-balanced"
         else:
             target_tier = "local-deep" if require_local else "cloud-deep"
 
         target_rank = TIER_RANK.get(target_tier, 3)
 
-        # Check session-sticky model first (keeps prompt caches warm)
-        sticky = self.store.get_sticky_model(session_id) if session_id else None
+        # Check session-sticky model first (scoped by requested model to avoid cross-mode stickiness)
+        sticky = self.store.get_sticky_model(session_id, req.lower()) if session_id else None
         sticky_key: Optional[tuple[str, str]] = None
         if sticky and int(sticky.get("consecutive_tool_failures") or 0) < 2:
             s_key = (sticky["provider"], sticky["model_id"])
