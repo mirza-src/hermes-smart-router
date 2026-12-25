@@ -237,6 +237,15 @@ class SmartRouterClient:
                 ctk.setdefault("enable_thinking", False)
                 eb["chat_template_kwargs"] = ctk
                 call_kwargs["extra_body"] = eb
+            # OpenRouter expects extra_body.reasoning instead of top-level reasoning_effort.
+            if "openrouter.ai" in str(cand.get("base_url") or "").lower() and "reasoning_effort" in call_kwargs:
+                effort_val = str(call_kwargs.pop("reasoning_effort") or "").strip().lower()
+                eb = dict(call_kwargs.get("extra_body") or {})
+                if effort_val == "none":
+                    eb["reasoning"] = {"enabled": False}
+                elif effort_val:
+                    eb["reasoning"] = {"effort": effort_val}
+                call_kwargs["extra_body"] = eb
             if extra_headers:
                 call_kwargs["extra_headers"] = extra_headers
             else:
@@ -314,6 +323,11 @@ class SmartRouterClient:
                 last_exc = exc
                 latency_ms = (time.perf_counter() - start_ts) * 1000.0
                 status = int(getattr(exc, "status_code", 0) or 0)
+                if status == 400 and kwargs.get("reasoning_effort") == "none":
+                    err_l = str(exc).lower()
+                    if "reasoning" in err_l and ("mandatory" in err_l or "cannot be disabled" in err_l):
+                        logger.warning("SmartRouter %s/%s requires reasoning (cannot disable); escalating...", provider, model_id)
+                        continue
                 if 400 <= status < 500 and status not in (408, 429):
                     # Non-retryable client error (e.g. 400 bad request)
                     self.store.record_outcome(

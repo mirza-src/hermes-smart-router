@@ -69,6 +69,18 @@ class SmartRouterProfile(ProviderProfile):
             pass
         return SmartRouterClient(store=store, router=router, session_id=session_id, timeout=timeout, agent_ref=agent_ref)
 
+    def build_api_kwargs_extras(
+        self, *, reasoning_config: dict | None = None, **context: Any
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not reasoning_config or not isinstance(reasoning_config, dict):
+            return {}, {}
+        effort = str(reasoning_config.get("effort") or "").strip().lower()
+        if effort == "none" or reasoning_config.get("enabled", True) is False:
+            return {}, {"reasoning_effort": "none"}
+        if effort:
+            return {}, {"reasoning_effort": effort}
+        return {}, {}
+
     def fetch_models(self, base_url: Optional[str] = None, api_key: Optional[str] = None, **kwargs: Any) -> list[str]:
         return _picker_catalog(bool(kwargs.get("force")))
 
