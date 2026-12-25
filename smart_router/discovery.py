@@ -71,12 +71,44 @@ def _slugify(name: str) -> str:
     return name.strip().lower().replace(" ", "-")
 
 
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dicts(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _load_yaml_with_includes(cfg_path: Path, _seen: Optional[set[Path]] = None) -> dict[str, Any]:
+    resolved = cfg_path.resolve()
+    seen = set() if _seen is None else _seen
+    if resolved in seen or not resolved.exists():
+        return {}
+    seen.add(resolved)
+    raw = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        return {}
+    inc = raw.pop("include", None)
+    if not inc:
+        return raw
+    includes = [inc] if isinstance(inc, str) else list(inc) if isinstance(inc, list) else []
+    base: dict[str, Any] = {}
+    for rel in includes:
+        if not isinstance(rel, str) or not rel.strip():
+            continue
+        inc_path = (resolved.parent / rel.strip()).resolve()
+        base = _deep_merge_dicts(base, _load_yaml_with_includes(inc_path, seen))
+    return _deep_merge_dicts(base, raw)
+
+
 def _load_hermes_config() -> dict[str, Any]:
     cfg_path = _hermes_home() / "config.yaml"
     if not cfg_path.exists():
         return {}
     try:
-        return yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        return _load_yaml_with_includes(cfg_path)
     except Exception:
         logger.debug("Failed to read Hermes config.yaml", exc_info=True)
         return {}
