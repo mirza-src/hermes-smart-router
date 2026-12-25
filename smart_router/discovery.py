@@ -28,6 +28,20 @@ _DEEP_RE = re.compile(r"(opus|pro|ultra|deep|neon|carbon|70b|72b|120b|405b|550b|
 _FREE_RE = re.compile(r"(:free|-free$)", re.IGNORECASE)
 
 
+def is_free_model(model_id: str, *, base_url: str = "", provider: str = "") -> bool:
+    """Return True if a model ID is explicitly free.
+
+    For OpenRouter, strictly allow only ``:free`` models and ``openrouter/free``
+    so ambiguous or zero-priced aliases cannot accidentally bill credits.
+    """
+    mid = str(model_id or "").strip().lower()
+    if not mid:
+        return False
+    if mid == "openrouter/free" or _FREE_RE.search(mid):
+        return True
+    return False
+
+
 def _hermes_home() -> Path:
     return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
 
@@ -146,7 +160,7 @@ def _apply_provider_settings(
     if override:
         if override.get("enabled") is False:
             return None
-        for k in ("base_url", "api_key_env", "api_key", "groups", "group", "is_local", "tier", "default_tier", "n_ctx", "default_n_ctx"):
+        for k in ("base_url", "api_key_env", "api_key", "groups", "group", "is_local", "free_only", "tier", "default_tier", "n_ctx", "default_n_ctx"):
             if k in override and override[k] is not None:
                 merged[k] = override[k]
 
@@ -186,6 +200,7 @@ def _apply_provider_settings(
         n_ctx_int = 0
 
     merged["is_local"] = is_local
+    merged["free_only"] = bool(merged.get("free_only", False))
     merged["groups"] = groups
     merged["routing_group"] = ",".join(groups)
     merged["default_tier"] = default_tier
@@ -326,6 +341,7 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
     routing_group = str(upstream.get("routing_group") or ("auto,local" if is_local else "auto,cloud")).strip().lower()
     default_tier = str(upstream.get("default_tier") or ("local-balanced" if is_local else "cloud-balanced"))
     default_n_ctx = int(upstream.get("default_n_ctx") or 0)
+    free_only = bool(upstream.get("free_only", False))
 
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -338,6 +354,8 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
                 continue
             mid = str(entry.get("id") or "").strip()
             if not mid or mid in seen_ids:
+                continue
+            if free_only and not is_free_model(mid, base_url=base_url, provider=provider):
                 continue
             seen_ids.add(mid)
             tier, cost_prior = classify_model_prior(
@@ -370,6 +388,8 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
                 continue
             mid = str(entry.get("id") or entry.get("model") or entry.get("name") or "").strip()
             if not mid or mid in seen_ids:
+                continue
+            if free_only and not is_free_model(mid, base_url=base_url, provider=provider):
                 continue
             seen_ids.add(mid)
             tier, cost_prior = classify_model_prior(

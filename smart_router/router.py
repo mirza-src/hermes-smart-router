@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 import httpx
 
-from .discovery import ModelDiscovery
+from .discovery import ModelDiscovery, get_configured_upstreams, is_free_model
 from .store import RouterStore
 
 logger = logging.getLogger(__name__)
@@ -169,9 +169,13 @@ class SmartRouter:
         require_local: bool,
         require_cloud: bool,
         required_group: Optional[str] = None,
+        free_only_providers: Optional[set[str]] = None,
     ) -> bool:
         if float(m.get("cooldown_until") or 0.0) > now:
             return False
+        if free_only_providers and str(m.get("provider") or "").strip().lower() in free_only_providers:
+            if not is_free_model(str(m.get("model_id") or ""), base_url=str(m.get("base_url") or ""), provider=str(m.get("provider") or "")):
+                return False
         m_groups = _model_groups(m)
         if required_group and required_group not in m_groups:
             return False
@@ -207,6 +211,11 @@ class SmartRouter:
     ) -> tuple[list[dict[str, Any]], str]:
         """Return ordered list of candidate models and detected task_type."""
         pool = self.discovery.refresh_if_needed()
+        free_only_providers = {
+            str(up["name"]).strip().lower()
+            for up in get_configured_upstreams()
+            if up.get("free_only")
+        }
         now = time.time()
         est_tokens = _estimate_tokens(messages, tools)
         exclude = exclude or set()
@@ -230,6 +239,12 @@ class SmartRouter:
             for m in pool:
                 full = f"{m['provider']}/{m['model_id']}"
                 if (req == full or req == m["model_id"]) and (m["provider"], m["model_id"]) not in exclude:
+                    if str(m.get("provider") or "").strip().lower() in free_only_providers and not is_free_model(
+                        str(m.get("model_id") or ""),
+                        base_url=str(m.get("base_url") or ""),
+                        provider=str(m.get("provider") or ""),
+                    ):
+                        continue
                     if float(m.get("cooldown_until") or 0.0) <= now:
                         exact.append(m)
             if exact:
@@ -255,6 +270,7 @@ class SmartRouter:
                 require_local=require_local,
                 require_cloud=require_cloud,
                 required_group=required_group,
+                free_only_providers=free_only_providers,
             )
         ]
 
@@ -266,6 +282,14 @@ class SmartRouter:
                 if (m["provider"], m["model_id"]) not in exclude
                 and float(m.get("cooldown_until") or 0.0) <= now
                 and int(m.get("n_ctx") or 32768) >= est_tokens
+                and (
+                    str(m.get("provider") or "").strip().lower() not in free_only_providers
+                    or is_free_model(
+                        str(m.get("model_id") or ""),
+                        base_url=str(m.get("base_url") or ""),
+                        provider=str(m.get("provider") or ""),
+                    )
+                )
             ]
 
         if not eligible:

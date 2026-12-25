@@ -294,6 +294,73 @@ class SmartRouterTests(unittest.TestCase):
         self.assertIn("cooldown", table)
         self.assertIn("local-coder", table)
 
+    def test_free_only_filters_paid_models_in_discovery_and_router(self) -> None:
+        parsed = _parse_models_payload(
+            {
+                "data": [
+                    {"id": "z-ai/glm-5.3:free", "context_length": 1000000},
+                    {"id": "openrouter/free", "context_length": 200000},
+                    {"id": "anthropic/claude-opus-5.6", "context_length": 1000000},
+                    {"id": "openrouter/auto", "context_length": 2000000},
+                ]
+            },
+            {
+                "name": "openrouter",
+                "base_url": "https://openrouter.ai/api/v1",
+                "api_key_env": "OPENROUTER_API_KEY",
+                "is_local": False,
+                "free_only": True,
+            },
+        )
+        self.assertEqual([m["model_id"] for m in parsed], ["z-ai/glm-5.3:free", "openrouter/free"])
+
+        # Stale paid rows in the store must also be skipped when free_only=True
+        self.store.upsert_discovered_models(
+            [
+                {
+                    "provider": "openrouter",
+                    "model_id": "anthropic/claude-opus-5.6",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "api_key_env": "OPENROUTER_API_KEY",
+                    "is_local": False,
+                    "tier": "cloud-deep",
+                    "n_ctx": 1000000,
+                    "cost_prior": 2.0,
+                },
+                {
+                    "provider": "openrouter",
+                    "model_id": "z-ai/glm-5.3:free",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "api_key_env": "OPENROUTER_API_KEY",
+                    "is_local": False,
+                    "tier": "cloud-balanced",
+                    "n_ctx": 1000000,
+                    "cost_prior": 0.1,
+                },
+            ]
+        )
+        discovery = MagicMock(spec=ModelDiscovery)
+        discovery.refresh_if_needed.return_value = self.store.list_models()
+        router = SmartRouter(self.store, discovery)
+        with (
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-test"}, clear=False),
+            patch(
+                "smart_router.router.get_configured_upstreams",
+                return_value=[{"name": "openrouter", "free_only": True}],
+            ),
+        ):
+            paid_cands, _ = router.select_candidates(
+                requested_model="openrouter/anthropic/claude-opus-5.6",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            self.assertTrue(all(m["model_id"].endswith(":free") or m["model_id"] == "openrouter/free" for m in paid_cands))
+
+            cloud_cands, _ = router.select_candidates(
+                requested_model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+            self.assertEqual([m["model_id"] for m in cloud_cands], ["z-ai/glm-5.3:free"])
+
 
 if __name__ == "__main__":
     unittest.main()
