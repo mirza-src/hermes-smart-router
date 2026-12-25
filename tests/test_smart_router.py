@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
+import openai
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 ROUTER_DIR = ROOT_DIR / "smart_router"
@@ -22,8 +23,8 @@ if "smart_router" not in sys.modules:
     _pkg.__path__ = [str(ROUTER_DIR)]
     sys.modules["smart_router"] = _pkg
 
-from smart_router.client import SmartRouterClient
-from smart_router.discovery import classify_model_prior, get_configured_upstreams, is_free_model
+from smart_router.client import INTERNAL_REASONING_KW, SmartRouterClient
+from smart_router.discovery import _parse_models_payload, classify_model_prior, get_configured_upstreams, is_free_model
 from smart_router.router import VIRTUAL_MODELS, SmartRouter, classify_task
 from smart_router.store import RouterStore
 
@@ -602,6 +603,325 @@ class SmartRouterFixTests(unittest.TestCase):
         self.assertFalse(is_free_model("google/gemini-flash-free", provider="openrouter"))
         self.assertFalse(is_free_model("openrouter/auto", provider="openrouter"))
         self.assertFalse(is_free_model("vendor/model:free-v2", base_url="https://openrouter.ai/api/v1"))
+
+    def test_smart_router_profile_forwards_raw_reasoning_config(self) -> None:
+        import importlib.util
+
+        registered_profiles: list[Any] = []
+        fake_providers = types.ModuleType("providers")
+        fake_providers_base = types.ModuleType("providers.base")
+
+        class _FakeProviderProfile:
+            def __init__(self, **kwargs: Any) -> None:
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+
+        fake_providers_base.ProviderProfile = _FakeProviderProfile  # type: ignore[attr-defined]
+        fake_providers.register_provider = lambda prof: registered_profiles.append(prof)  # type: ignore[attr-defined]
+        fake_providers.base = fake_providers_base  # type: ignore[attr-defined]
+
+        spec = importlib.util.spec_from_file_location("smart_router.__init__", str(ROUTER_DIR / "__init__.py"))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        mod.__package__ = "smart_router"
+        with patch.dict(sys.modules, {"providers": fake_providers, "providers.base": fake_providers_base}):
+            spec.loader.exec_module(mod)
+
+        prof = registered_profiles[0]
+        self.assertEqual(prof.build_api_kwargs_extras(reasoning_config=None), ({}, {}))
+        cfg = {"enabled": False, "effort": "none", "max_tokens": 0}
+        eb, tl = prof.build_api_kwargs_extras(reasoning_config=cfg)
+        self.assertEqual(eb, {})
+        self.assertEqual(tl, {INTERNAL_REASONING_KW: cfg})
+        # Mutating returned copy must not mutate caller dict
+        tl[INTERNAL_REASONING_KW]["effort"] = "high"
+        self.assertEqual(cfg["effort"], "none")
+
+    def test_provider_profile_delegation_openrouter_local_and_fallback(self) -> None:
+        self._seed_local_and_cloud()
+        router = self._make_router()
+        client = SmartRouterClient(store=self.store, router=router, session_id="sess-reason")
+
+        captured: list[dict[str, Any]] = []
+        ok_resp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        )
+        mock_upstream = MagicMock()
+
+        def _capture_create(**kw: Any) -> Any:
+            captured.append(kw)
+            return ok_resp
+
+        mock_upstream.chat.completions.create.side_effect = _capture_create
+
+        or_calls: list[dict[str, Any]] = []
+
+        def _or_build_extras(*, reasoning_config=None, supports_reasoning=False, model=None, base_url=None, **_ctx):
+            or_calls.append({"rc": reasoning_config, "supports": supports_reasoning, "model": model, "base_url": base_url})
+            if not supports_reasoning:
+                return {}, {}
+            return {"reasoning": {"enabled": False}}, {"extra_headers": {"x-grok-conv-id": "pin-1"}}
+
+        or_profile = SimpleNamespace(name="openrouter", base_url="https://openrouter.ai/api/v1", build_api_kwargs_extras=_or_build_extras)
+        custom_profile = SimpleNamespace(
+            name="custom",
+            base_url="",
+            build_api_kwargs_extras=lambda *, reasoning_config=None, **_ctx: (
+                {},
+                {"reasoning_effort": "none"} if (reasoning_config or {}).get("enabled") is False or (reasoning_config or {}).get("effort") == "none" else {"reasoning_effort": str((reasoning_config or {}).get("effort") or "")},
+            ),
+        )
+        ds_profile = SimpleNamespace(
+            name="deepseek",
+            base_url="https://api.deepseek.com/v1",
+            build_api_kwargs_extras=lambda *, reasoning_config=None, **_ctx: ({"thinking": {"type": "disabled"}}, {}),
+        )
+        fake_providers = types.ModuleType("providers")
+        fake_providers.get_provider_profile = lambda name: {"openrouter": or_profile, "custom": custom_profile}.get(name)  # type: ignore[attr-defined]
+        fake_providers.profile_for_host = lambda url: ds_profile if "deepseek.com" in str(url) else None  # type: ignore[attr-defined]
+        fake_providers.list_providers = lambda: [or_profile, custom_profile, ds_profile]  # type: ignore[attr-defined]
+
+        self.store.upsert_discovered_models(
+            [
+                {
+                    "provider": "ds-relay",
+                    "model_id": "deepseek-v4-pro",
+                    "base_url": "https://api.deepseek.com/v1",
+                    "api_key_env": "DEEPSEEK_API_KEY",
+                    "is_local": False,
+                    "tier": "cloud-deep",
+                    "n_ctx": 128000,
+                    "cost_prior": 1.0,
+                }
+            ]
+        )
+
+        with (
+            patch.dict(sys.modules, {"providers": fake_providers}),
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-k", "DEEPSEEK_API_KEY": "ds-k"}, clear=False),
+            patch.object(client, "_get_upstream_client", return_value=mock_upstream),
+            patch("smart_router.client._query_reasoning_caps", return_value={"supports_reasoning": True}),
+        ):
+            # 1. OpenRouter with enabled=False normalizes to extra_body.reasoning={"effort": "none"} and pops internal kwarg
+            client.chat.completions.create(
+                model="openrouter/openai/gpt-5.4",
+                messages=[{"role": "user", "content": "hi"}],
+                extra_headers={"x-custom": "1"},
+                **{INTERNAL_REASONING_KW: {"enabled": False}},
+            )
+            self.assertNotIn(INTERNAL_REASONING_KW, captured[-1])
+            self.assertNotIn("reasoning_effort", captured[-1])
+            self.assertEqual(captured[-1]["extra_body"]["reasoning"], {"effort": "none"})
+            self.assertEqual(captured[-1]["extra_headers"], {"x-custom": "1", "x-grok-conv-id": "pin-1"})
+            self.assertEqual(or_calls[-1]["rc"], {"effort": "none"})
+            self.assertTrue(or_calls[-1]["supports"])
+
+            # 2. Local endpoint keeps custom reasoning_effort="none" AND sets chat_template_kwargs.enable_thinking=False
+            client.chat.completions.create(
+                model="local-fast/qwen3-8b",
+                messages=[{"role": "user", "content": "hi"}],
+                **{INTERNAL_REASONING_KW: {"enabled": False}},
+            )
+            self.assertNotIn(INTERNAL_REASONING_KW, captured[-1])
+            self.assertEqual(captured[-1]["reasoning_effort"], "none")
+            self.assertEqual(captured[-1]["extra_body"]["chat_template_kwargs"]["enable_thinking"], False)
+
+            # 3. profile_for_host matches DeepSeek relay and applies provider-native thinking payload
+            client.chat.completions.create(
+                model="ds-relay/deepseek-v4-pro",
+                messages=[{"role": "user", "content": "hi"}],
+                **{INTERNAL_REASONING_KW: {"effort": "none"}},
+            )
+            self.assertNotIn(INTERNAL_REASONING_KW, captured[-1])
+            self.assertNotIn("reasoning_effort", captured[-1])
+            self.assertEqual(captured[-1]["extra_body"]["thinking"], {"type": "disabled"})
+
+        # 4. OpenRouter supports_reasoning=False omits reasoning extra_body
+        with (
+            patch.dict(sys.modules, {"providers": fake_providers}),
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-k"}, clear=False),
+            patch.object(client, "_get_upstream_client", return_value=mock_upstream),
+            patch("smart_router.client._query_reasoning_caps", return_value={"supports_reasoning": False}),
+        ):
+            client.chat.completions.create(
+                model="openrouter/openai/gpt-5.4",
+                messages=[{"role": "user", "content": "hi"}],
+                **{INTERNAL_REASONING_KW: {"effort": "none"}},
+            )
+            self.assertNotIn("extra_body", captured[-1])
+
+        # 5. Safe fallback when providers module is unavailable
+        with (
+            patch.dict(sys.modules, {"providers": None}),
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-k"}, clear=False),
+            patch.object(client, "_get_upstream_client", return_value=mock_upstream),
+            patch("smart_router.client._query_reasoning_caps", return_value=None),
+        ):
+            client.chat.completions.create(
+                model="openrouter/openai/gpt-5.4",
+                messages=[{"role": "user", "content": "hi"}],
+                **{INTERNAL_REASONING_KW: {"effort": "none"}},
+            )
+            self.assertEqual(captured[-1]["extra_body"]["reasoning"], {"effort": "none"})
+            client.chat.completions.create(
+                model="local-fast/qwen3-8b",
+                messages=[{"role": "user", "content": "hi"}],
+                **{INTERNAL_REASONING_KW: {"effort": "none"}},
+            )
+            self.assertEqual(captured[-1]["reasoning_effort"], "none")
+            self.assertEqual(captured[-1]["extra_body"]["chat_template_kwargs"]["enable_thinking"], False)
+
+    def test_store_reasoning_mandatory_migration_and_discovery(self) -> None:
+        import sqlite3
+
+        legacy_db = Path(self.tmpdir.name) / "legacy.db"
+        conn = sqlite3.connect(str(legacy_db))
+        conn.execute(
+            """
+            CREATE TABLE models (
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                api_key_env TEXT NOT NULL DEFAULT '',
+                is_local INTEGER NOT NULL DEFAULT 0,
+                tier TEXT NOT NULL DEFAULT 'cloud-balanced',
+                n_ctx INTEGER NOT NULL DEFAULT 0,
+                cost_prior REAL NOT NULL DEFAULT 1.0,
+                score REAL NOT NULL DEFAULT 0.80,
+                total_calls INTEGER NOT NULL DEFAULT 0,
+                success_calls INTEGER NOT NULL DEFAULT 0,
+                tool_failures INTEGER NOT NULL DEFAULT 0,
+                errors_429 INTEGER NOT NULL DEFAULT 0,
+                errors_5xx INTEGER NOT NULL DEFAULT 0,
+                cooldown_until REAL NOT NULL DEFAULT 0.0,
+                cooldown_reason TEXT NOT NULL DEFAULT '',
+                last_seen_at REAL NOT NULL DEFAULT 0.0,
+                discovered_at REAL NOT NULL DEFAULT 0.0,
+                PRIMARY KEY (provider, model_id)
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = RouterStore(legacy_db)
+        try:
+            cols = {row[1] for row in migrated._conn.execute("PRAGMA table_info(models)").fetchall()}
+            self.assertIn("reasoning_mandatory", cols)
+            self.assertIn("routing_group", cols)
+
+            parsed = _parse_models_payload(
+                {
+                    "data": [
+                        {"id": "vendor/mandatory-model:free", "reasoning": {"mandatory": True}},
+                        {"id": "vendor/optional-model:free", "reasoning": {"mandatory": False}},
+                    ]
+                },
+                {"name": "openrouter", "base_url": "https://openrouter.ai/api/v1", "is_local": False, "free_only": True},
+            )
+            migrated.upsert_discovered_models(parsed)
+            by_id = {m["model_id"]: m for m in migrated.list_models()}
+            self.assertEqual(by_id["vendor/mandatory-model:free"]["reasoning_mandatory"], 1)
+            self.assertEqual(by_id["vendor/optional-model:free"]["reasoning_mandatory"], 0)
+
+            # Dynamic flag persists across rediscovery when catalog omits mandatory=True
+            migrated.set_reasoning_mandatory("openrouter", "vendor/optional-model:free", True)
+            migrated.upsert_discovered_models(parsed)
+            by_id2 = {m["model_id"]: m for m in migrated.list_models()}
+            self.assertEqual(by_id2["vendor/optional-model:free"]["reasoning_mandatory"], 1)
+        finally:
+            migrated._conn.close()
+
+    def test_reasoning_mandatory_400_learning_and_router_deprioritization(self) -> None:
+        self.store.upsert_discovered_models(
+            [
+                {
+                    "provider": "openrouter",
+                    "model_id": "vendor/must-think:free",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "api_key_env": "OPENROUTER_API_KEY",
+                    "is_local": False,
+                    "tier": "cloud-fast",
+                    "n_ctx": 128000,
+                    "cost_prior": 0.1,
+                },
+                {
+                    "provider": "openrouter",
+                    "model_id": "vendor/can-disable:free",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "api_key_env": "OPENROUTER_API_KEY",
+                    "is_local": False,
+                    "tier": "cloud-fast",
+                    "n_ctx": 128000,
+                    "cost_prior": 0.2,
+                },
+            ]
+        )
+        router = self._make_router()
+        client = SmartRouterClient(store=self.store, router=router, session_id="sess-mand")
+
+        req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+        err_400 = openai.BadRequestError(
+            "Reasoning is mandatory for this endpoint and cannot be disabled",
+            response=httpx.Response(400, request=req),
+            body=None,
+        )
+        ok_resp = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        )
+        mock_upstream = MagicMock()
+        mock_upstream.chat.completions.create.side_effect = [err_400, ok_resp]
+
+        with (
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-k"}, clear=False),
+            patch.object(client, "_get_upstream_client", return_value=mock_upstream),
+            patch("smart_router.client._lookup_upstream_profile", return_value=None),
+            patch("smart_router.client._query_reasoning_caps", return_value=None),
+            patch("smart_router.router.random.random", return_value=0.99),
+        ):
+            resp = client.chat.completions.create(
+                model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+                **{INTERNAL_REASONING_KW: {"enabled": False}},
+            )
+            self.assertEqual(resp.choices[0].message.content, "ok")
+
+            # Verify DB persisted reasoning_mandatory=1 on the failing model only
+            by_id = {m["model_id"]: m for m in self.store.list_models()}
+            self.assertEqual(by_id["vendor/must-think:free"]["reasoning_mandatory"], 1)
+            self.assertEqual(by_id["vendor/can-disable:free"]["reasoning_mandatory"], 0)
+
+            # Even if sticky points to the mandatory model, reasoning_disabled=True skips it
+            self.store.set_sticky_model("sess-mand", "EASY", "openrouter", "vendor/must-think:free", requested_model="cloud")
+            cands_off, _ = router.select_candidates(
+                requested_model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+                session_id="sess-mand",
+                reasoning_disabled=True,
+            )
+            self.assertEqual([c["model_id"] for c in cands_off], ["vendor/can-disable:free"])
+
+            # When reasoning is enabled, mandatory model is still eligible
+            cands_on, _ = router.select_candidates(
+                requested_model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+                session_id="sess-mand",
+                reasoning_disabled=False,
+            )
+            self.assertEqual(cands_on[0]["model_id"], "vendor/must-think:free")
+
+            # When ALL eligible models are mandatory, keep them as last-resort fallback
+            self.store.set_reasoning_mandatory("openrouter", "vendor/can-disable:free", True)
+            cands_fallback, _ = router.select_candidates(
+                requested_model="cloud",
+                messages=[{"role": "user", "content": "hi"}],
+                session_id="sess-mand",
+                reasoning_disabled=True,
+            )
+            self.assertEqual(len(cands_fallback), 2)
 
 
 if __name__ == "__main__":

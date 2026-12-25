@@ -243,6 +243,7 @@ class SmartRouter:
         tools: Any = None,
         session_id: str = "",
         exclude: Optional[set[tuple[str, str]]] = None,
+        reasoning_disabled: bool = False,
     ) -> tuple[list[dict[str, Any]], str]:
         """Return ordered list of candidate models and detected task_type."""
         pool = self.discovery.refresh_if_needed()
@@ -324,6 +325,13 @@ class SmartRouter:
 
         if not eligible:
             return ([], task_type)
+
+        # Deprioritize models known to require reasoning when reasoning is disabled;
+        # keep them only as a last-resort fallback if no non-mandatory candidates exist.
+        if reasoning_disabled:
+            non_mandatory = [m for m in eligible if not bool(m.get("reasoning_mandatory"))]
+            if non_mandatory:
+                eligible = non_mandatory
 
         # Target tier preference
         if req in ("local-fast", "local-balanced", "local-deep"):

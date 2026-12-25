@@ -74,12 +74,7 @@ class SmartRouterProfile(ProviderProfile):
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if not reasoning_config or not isinstance(reasoning_config, dict):
             return {}, {}
-        effort = str(reasoning_config.get("effort") or "").strip().lower()
-        if effort == "none" or reasoning_config.get("enabled", True) is False:
-            return {}, {"reasoning_effort": "none"}
-        if effort:
-            return {}, {"reasoning_effort": effort}
-        return {}, {}
+        return {}, {"_smart_router_reasoning_config": dict(reasoning_config)}
 
     def fetch_models(self, base_url: Optional[str] = None, api_key: Optional[str] = None, **kwargs: Any) -> list[str]:
         return _picker_catalog(bool(kwargs.get("force")))

@@ -17,6 +17,195 @@ from .store import RouterStore
 
 logger = logging.getLogger(__name__)
 
+INTERNAL_REASONING_KW = "_smart_router_reasoning_config"
+
+
+def _is_reasoning_disabled(reasoning_config: Optional[dict[str, Any]]) -> bool:
+    if not isinstance(reasoning_config, dict):
+        return False
+    effort = str(reasoning_config.get("effort") or "").strip().lower()
+    return effort == "none" or reasoning_config.get("enabled", True) is False
+
+
+def _is_openrouter_endpoint(provider: str, base_url: str) -> bool:
+    prov = (provider or "").strip().lower()
+    url = (base_url or "").strip().lower()
+    return prov in ("openrouter", "or") or "openrouter.ai" in url
+
+
+def _is_non_router_profile(prof: Any) -> bool:
+    if prof is None:
+        return False
+    name = str(getattr(prof, "name", "") or "").strip().lower().replace(" ", "-")
+    return name not in ("", "smart_router", "smart-router")
+
+
+def _lookup_upstream_profile(provider: str, base_url: str) -> Any:
+    """Resolve the upstream Hermes ProviderProfile by provider name, host, base_url, or custom fallback."""
+    try:
+        import providers as _providers_mod  # type: ignore[import-not-found]
+    except Exception:
+        return None
+
+    prov_raw = (provider or "").strip().lower()
+    get_profile = getattr(_providers_mod, "get_provider_profile", None)
+    if callable(get_profile):
+        candidates: list[str] = []
+        for cand in (prov_raw, prov_raw.replace("-", "_")):
+            if cand and cand not in candidates:
+                candidates.append(cand)
+        for cand in candidates:
+            try:
+                prof = get_profile(cand)
+            except Exception:
+                prof = None
+            if _is_non_router_profile(prof):
+                return prof
+
+    profile_for_host = getattr(_providers_mod, "profile_for_host", None)
+    if callable(profile_for_host) and base_url:
+        try:
+            prof = profile_for_host(base_url)
+        except Exception:
+            prof = None
+        if _is_non_router_profile(prof):
+            return prof
+
+    url_norm = (base_url or "").strip().rstrip("/").lower()
+    list_fn = getattr(_providers_mod, "list_providers", None)
+    if callable(list_fn) and url_norm:
+        try:
+            registered = list_fn()
+            profiles = list(registered.values()) if isinstance(registered, dict) else list(registered or ())
+        except Exception:
+            profiles = []
+        for prof in profiles:
+            if not _is_non_router_profile(prof):
+                continue
+            prof_url = str(getattr(prof, "base_url", "") or "").strip().rstrip("/").lower()
+            if prof_url and prof_url == url_norm:
+                return prof
+
+    if callable(get_profile):
+        try:
+            prof = get_profile("custom")
+        except Exception:
+            prof = None
+        if _is_non_router_profile(prof):
+            return prof
+    return None
+
+
+def _query_reasoning_caps(provider: str, model_id: str, base_url: str) -> Optional[dict[str, Any]]:
+    """Query Hermes's cached reasoning capability metadata without blocking on network."""
+    prov = (provider or "").strip().lower()
+    url = (base_url or "").strip().lower()
+    try:
+        from hermes_cli import models_reasoning_caps as _mrc  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        if _is_openrouter_endpoint(prov, url):
+            caps = _mrc.openrouter_model_reasoning_capabilities(model_id)
+            if caps is None:
+                _mrc.warm_openrouter_reasoning_caps_async()
+            return caps
+        if prov in ("nous", "nous-portal", "nousresearch") or "nousresearch.com" in url:
+            caps = _mrc.nous_model_reasoning_capabilities(model_id)
+            if caps is None:
+                _mrc.warm_nous_reasoning_caps_async()
+            return caps
+    except Exception:
+        return None
+    return None
+
+
+def _apply_upstream_reasoning(
+    call_kwargs: dict[str, Any],
+    *,
+    provider: str,
+    base_url: str,
+    model_id: str,
+    is_local: bool,
+    reasoning_config: dict[str, Any],
+    reasoning_disabled: bool,
+    store: RouterStore,
+) -> None:
+    """Translate reasoning_config via the upstream ProviderProfile (with safe fallbacks)."""
+    call_kwargs.pop("reasoning_effort", None)
+    is_openrouter = _is_openrouter_endpoint(provider, base_url)
+    caps = _query_reasoning_caps(provider, model_id, base_url)
+    if caps and caps.get("mandatory") is True:
+        store.set_reasoning_mandatory(provider, model_id, True)
+    supports_reasoning = bool(caps.get("supports_reasoning")) if (caps is not None and "supports_reasoning" in caps) else True
+
+    profile_rc = {"effort": "none"} if (is_openrouter and reasoning_disabled) else dict(reasoning_config)
+    profile = _lookup_upstream_profile(provider, base_url)
+
+    eb_add: dict[str, Any] = {}
+    tl_add: dict[str, Any] = {}
+    if profile is not None and callable(getattr(profile, "build_api_kwargs_extras", None)):
+        try:
+            res = profile.build_api_kwargs_extras(
+                reasoning_config=profile_rc,
+                supports_reasoning=supports_reasoning,
+                model=model_id,
+                base_url=base_url,
+            )
+            if isinstance(res, tuple) and len(res) == 2:
+                eb_add = dict(res[0] or {})
+                tl_add = dict(res[1] or {})
+        except Exception:
+            logger.debug("ProviderProfile.build_api_kwargs_extras failed for %s/%s", provider, model_id, exc_info=True)
+            profile = None
+
+    if profile is None:
+        effort = str(profile_rc.get("effort") or "").strip().lower()
+        if is_openrouter:
+            if supports_reasoning:
+                if reasoning_disabled:
+                    eb_add["reasoning"] = {"effort": "none"}
+                elif effort:
+                    eb_add["reasoning"] = {"effort": effort}
+        elif reasoning_disabled:
+            tl_add["reasoning_effort"] = "none"
+        elif effort:
+            tl_add["reasoning_effort"] = effort
+
+    for k, v in tl_add.items():
+        if k == "extra_headers" and isinstance(v, dict):
+            merged_headers = dict(call_kwargs.get("extra_headers") or {})
+            merged_headers.update(v)
+            call_kwargs["extra_headers"] = merged_headers
+        else:
+            call_kwargs[k] = v
+
+    eb = dict(call_kwargs.get("extra_body") or {})
+    for k, v in eb_add.items():
+        if k == "chat_template_kwargs" and isinstance(v, dict):
+            ctk = dict(eb.get("chat_template_kwargs") or {})
+            ctk.update(v)
+            eb["chat_template_kwargs"] = ctk
+        else:
+            eb[k] = v
+
+    # Some OpenRouter models (e.g. ~recursive/flint-latest:free) silently ignore {"enabled": false};
+    # normalize disabled reasoning objects to {"effort": "none"}.
+    if is_openrouter and reasoning_disabled:
+        or_reasoning = eb.get("reasoning")
+        if isinstance(or_reasoning, dict) and or_reasoning.get("enabled") is False:
+            eb["reasoning"] = {"effort": "none"}
+
+    # llama-server ignores OpenAI's reasoning_effort="none"; map disabled reasoning to
+    # chat_template_kwargs.enable_thinking=False for local endpoints.
+    if is_local and reasoning_disabled:
+        ctk = dict(eb.get("chat_template_kwargs") or {})
+        ctk.setdefault("enable_thinking", False)
+        eb["chat_template_kwargs"] = ctk
+
+    if eb:
+        call_kwargs["extra_body"] = eb
+
 
 def _parse_int_header(headers: Any, *names: str) -> Optional[int]:
     for name in names:
@@ -204,6 +393,16 @@ class SmartRouterClient:
         extra_headers = dict(kwargs.get("extra_headers") or {})
         session_id = str(extra_headers.pop("x-hermes-session-id", "") or self.session_id or "")
 
+        raw_rc = kwargs.get(INTERNAL_REASONING_KW)
+        if isinstance(raw_rc, dict):
+            reasoning_config: Optional[dict[str, Any]] = dict(raw_rc)
+        elif kwargs.get("reasoning_effort"):
+            eff = str(kwargs.get("reasoning_effort") or "").strip().lower()
+            reasoning_config = {"effort": eff} if eff else None
+        else:
+            reasoning_config = None
+        reasoning_disabled = _is_reasoning_disabled(reasoning_config)
+
         exclude: set[tuple[str, str]] = set()
         last_exc: Optional[Exception] = None
 
@@ -214,6 +413,7 @@ class SmartRouterClient:
                 tools=tools,
                 session_id=session_id,
                 exclude=exclude,
+                reasoning_disabled=reasoning_disabled,
             )
             if not candidates:
                 break
@@ -228,26 +428,23 @@ class SmartRouterClient:
             upstream = self._get_upstream_client(provider, cand["base_url"], api_key)
 
             call_kwargs = dict(kwargs)
+            call_kwargs.pop(INTERNAL_REASONING_KW, None)
             call_kwargs["model"] = model_id
-            # llama-server ignores OpenAI's reasoning_effort="none"; map it to
-            # chat_template_kwargs.enable_thinking=False for local endpoints.
-            if cand.get("is_local") and call_kwargs.get("reasoning_effort") == "none":
-                eb = dict(call_kwargs.get("extra_body") or {})
-                ctk = dict(eb.get("chat_template_kwargs") or {})
-                ctk.setdefault("enable_thinking", False)
-                eb["chat_template_kwargs"] = ctk
-                call_kwargs["extra_body"] = eb
-            # OpenRouter expects extra_body.reasoning.effort instead of top-level reasoning_effort.
-            if "openrouter.ai" in str(cand.get("base_url") or "").lower() and "reasoning_effort" in call_kwargs:
-                effort_val = str(call_kwargs.pop("reasoning_effort") or "").strip().lower()
-                if effort_val:
-                    eb = dict(call_kwargs.get("extra_body") or {})
-                    eb["reasoning"] = {"effort": effort_val}
-                    call_kwargs["extra_body"] = eb
             if extra_headers:
                 call_kwargs["extra_headers"] = extra_headers
             else:
                 call_kwargs.pop("extra_headers", None)
+            if reasoning_config is not None:
+                _apply_upstream_reasoning(
+                    call_kwargs,
+                    provider=provider,
+                    base_url=str(cand.get("base_url") or ""),
+                    model_id=model_id,
+                    is_local=bool(cand.get("is_local")),
+                    reasoning_config=reasoning_config,
+                    reasoning_disabled=reasoning_disabled,
+                    store=self.store,
+                )
 
             # Ensure streaming returns usage when supported
             if call_kwargs.get("stream"):
@@ -321,10 +518,15 @@ class SmartRouterClient:
                 last_exc = exc
                 latency_ms = (time.perf_counter() - start_ts) * 1000.0
                 status = int(getattr(exc, "status_code", 0) or 0)
-                if status == 400 and kwargs.get("reasoning_effort") == "none":
+                if status == 400 and reasoning_disabled:
                     err_l = str(exc).lower()
                     if "reasoning" in err_l and ("mandatory" in err_l or "cannot be disabled" in err_l):
-                        logger.warning("SmartRouter %s/%s requires reasoning (cannot disable); escalating...", provider, model_id)
+                        self.store.set_reasoning_mandatory(provider, model_id, True)
+                        logger.warning(
+                            "SmartRouter %s/%s requires reasoning (cannot disable); marking mandatory and escalating...",
+                            provider,
+                            model_id,
+                        )
                         continue
                 if 400 <= status < 500 and status not in (408, 429):
                     # Non-retryable client error (e.g. 400 bad request)

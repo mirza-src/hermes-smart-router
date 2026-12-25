@@ -518,6 +518,7 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
                 default_tier=default_tier,
                 pricing=entry.get("pricing"),
             )
+            raw_reasoning = entry.get("reasoning") if isinstance(entry.get("reasoning"), dict) else {}
             items.append(
                 {
                     "provider": provider,
@@ -530,6 +531,7 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
                     "tier": tier,
                     "n_ctx": _detect_n_ctx(entry, default_n_ctx),
                     "cost_prior": cost_prior,
+                    "reasoning_mandatory": raw_reasoning.get("mandatory") is True,
                 }
             )
 
@@ -557,6 +559,7 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
                 is_local=is_local,
                 default_tier=default_tier,
             )
+            raw_reasoning = entry.get("reasoning") if isinstance(entry.get("reasoning"), dict) else {}
             items.append(
                 {
                     "provider": provider,
@@ -569,6 +572,7 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
                     "tier": tier,
                     "n_ctx": _detect_n_ctx(entry, default_n_ctx),
                     "cost_prior": cost_prior,
+                    "reasoning_mandatory": raw_reasoning.get("mandatory") is True,
                 }
             )
 

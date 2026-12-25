@@ -63,6 +63,7 @@ class RouterStore:
                 errors_5xx INTEGER NOT NULL DEFAULT 0,
                 cooldown_until REAL NOT NULL DEFAULT 0.0,
                 cooldown_reason TEXT NOT NULL DEFAULT '',
+                reasoning_mandatory INTEGER NOT NULL DEFAULT 0,
                 last_seen_at REAL NOT NULL DEFAULT 0.0,
                 discovered_at REAL NOT NULL DEFAULT 0.0,
                 PRIMARY KEY (provider, model_id)
@@ -111,10 +112,12 @@ class RouterStore:
             );
             """
         )
-        # Lightweight migration for existing DBs missing routing_group
+        # Lightweight migrations for existing DBs
         cols = {row[1] for row in self._conn.execute("PRAGMA table_info(models)").fetchall()}
         if "routing_group" not in cols:
             self._conn.execute("ALTER TABLE models ADD COLUMN routing_group TEXT NOT NULL DEFAULT ''")
+        if "reasoning_mandatory" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN reasoning_mandatory INTEGER NOT NULL DEFAULT 0")
         self._conn.commit()
 
     def upsert_discovered_models(self, models: list[dict[str, Any]]) -> None:
@@ -128,8 +131,9 @@ class RouterStore:
                     """
                     INSERT INTO models (
                         provider, model_id, display_name, base_url, api_key_env,
-                        is_local, routing_group, tier, n_ctx, cost_prior, last_seen_at, discovered_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        is_local, routing_group, tier, n_ctx, cost_prior,
+                        reasoning_mandatory, last_seen_at, discovered_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(provider, model_id) DO UPDATE SET
                         display_name = excluded.display_name,
                         base_url = excluded.base_url,
@@ -139,6 +143,7 @@ class RouterStore:
                         tier = excluded.tier,
                         n_ctx = CASE WHEN excluded.n_ctx > 0 THEN excluded.n_ctx ELSE models.n_ctx END,
                         cost_prior = excluded.cost_prior,
+                        reasoning_mandatory = MAX(models.reasoning_mandatory, excluded.reasoning_mandatory),
                         last_seen_at = excluded.last_seen_at
                     """,
                     (
@@ -154,6 +159,7 @@ class RouterStore:
                         m.get("tier", "cloud-balanced"),
                         int(m.get("n_ctx") or 0),
                         float(m.get("cost_prior", 1.0)),
+                        1 if m.get("reasoning_mandatory") else 0,
                         now,
                         now,
                     ),
@@ -240,6 +246,14 @@ class RouterStore:
                 WHERE provider = ? AND model_id = ?
                 """,
                 (until, reason, provider, model_id),
+            )
+            self._conn.commit()
+
+    def set_reasoning_mandatory(self, provider: str, model_id: str, mandatory: bool = True) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE models SET reasoning_mandatory = ? WHERE provider = ? AND model_id = ?",
+                (1 if mandatory else 0, provider, model_id),
             )
             self._conn.commit()
 
