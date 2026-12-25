@@ -32,7 +32,14 @@ sys.modules["smart_router_ui"] = _ui_mod
 _ui_spec.loader.exec_module(_ui_mod)
 
 from smart_router.client import SmartRouterClient
-from smart_router.discovery import ModelDiscovery, _parse_models_payload, classify_model_prior
+from smart_router.discovery import (
+    ModelDiscovery,
+    _is_local_url,
+    _parse_models_payload,
+    classify_model_prior,
+    get_configured_groups,
+    get_configured_upstreams,
+)
 from smart_router.router import SmartRouter
 from smart_router.store import RouterStore
 from smart_router_ui import format_limits_table
@@ -108,6 +115,105 @@ class SmartRouterTests(unittest.TestCase):
         self.assertEqual(len(parsed), 1)
         self.assertEqual(parsed[0]["model_id"], "new-model-9b")
         self.assertEqual(parsed[0]["n_ctx"], 65536)
+
+    def test_is_local_url_detection(self) -> None:
+        self.assertTrue(_is_local_url("http://127.0.0.1:8089/v1"))
+        self.assertTrue(_is_local_url("http://localhost:8080/v1"))
+        self.assertTrue(_is_local_url("http://[::1]:1234/v1"))
+        self.assertFalse(_is_local_url("https://api.example.com/v1"))
+        self.assertTrue(_is_local_url("http://192.168.1.50:8080/v1"))
+        self.assertTrue(_is_local_url("http://100.100.100.1:8080/v1"))
+        self.assertTrue(_is_local_url("http://zephyrus.local:8083/v1"))
+        self.assertTrue(_is_local_url("https://legion.tailc4d4bc.ts.net/v1"))
+        self.assertTrue(_is_local_url("http://mybox:8080/v1", local_hosts=["mybox"]))
+
+    def test_config_overrides_and_custom_groups(self) -> None:
+        cfg = {
+            "custom_providers": [
+                {"name": "Local Box", "base_url": "http://192.168.1.20:8081/v1"},
+                {"name": "Antigravity (CLI)", "base_url": "http://127.0.0.1:8089/v1"},
+                {"name": "Disabled Cloud", "base_url": "https://disabled.example.com/v1", "key_env": "DISABLED_KEY"},
+            ],
+            "smart_router": {
+                "overrides": {
+                    "Local Box": {"groups": ["auto", "local", "coding"], "tier": "local-balanced"},
+                    "Antigravity (CLI)": {"groups": ["auto", "cloud"]},
+                    "Disabled Cloud": {"enabled": False},
+                },
+                "providers": [
+                    {"name": "Extra Cloud", "base_url": "https://extra.example.com/v1", "key_env": "EXTRA_KEY"},
+                ],
+            },
+        }
+        with patch("smart_router.discovery._load_hermes_config", return_value=cfg):
+            upstreams = get_configured_upstreams()
+            groups = get_configured_groups()
+
+        by_name = {u["name"]: u for u in upstreams}
+        self.assertEqual(set(by_name.keys()), {"local-box", "antigravity-(cli)", "extra-cloud"})
+        self.assertTrue(by_name["local-box"]["is_local"])
+        self.assertEqual(by_name["local-box"]["groups"], ["auto", "local", "coding"])
+        self.assertFalse(by_name["antigravity-(cli)"]["is_local"])
+        self.assertEqual(by_name["antigravity-(cli)"]["groups"], ["auto", "cloud"])
+        self.assertEqual(by_name["extra-cloud"]["default_n_ctx"], 0)
+        self.assertEqual(groups, ["auto", "local", "cloud", "coding"])
+
+        # Custom group routing in SmartRouter (multi-group membership)
+        self.store.upsert_discovered_models(
+            [
+                {
+                    "provider": "local-box",
+                    "model_id": "coder-model",
+                    "base_url": "http://192.168.1.20:8081/v1",
+                    "is_local": True,
+                    "routing_group": "auto,local,coding",
+                    "tier": "local-balanced",
+                    "n_ctx": 65536,
+                    "cost_prior": 0.02,
+                },
+                {
+                    "provider": "antigravity-(cli)",
+                    "model_id": "auto",
+                    "base_url": "http://127.0.0.1:8089/v1",
+                    "is_local": False,
+                    "routing_group": "auto,cloud",
+                    "tier": "cloud-balanced",
+                    "n_ctx": 65536,
+                    "cost_prior": 1.0,
+                },
+                {
+                    "provider": "cloud-only",
+                    "model_id": "excluded-from-auto",
+                    "base_url": "https://example.com/v1",
+                    "is_local": False,
+                    "routing_group": "cloud",
+                    "tier": "cloud-balanced",
+                    "n_ctx": 65536,
+                    "cost_prior": 0.5,
+                },
+            ]
+        )
+        discovery = MagicMock(spec=ModelDiscovery)
+        discovery.refresh_if_needed.side_effect = lambda **_kw: self.store.list_models()
+        router = SmartRouter(self.store, discovery)
+        cands, _ = router.select_candidates(
+            requested_model="coding",
+            messages=[{"role": "user", "content": "refactor this"}],
+            session_id="sess-coding",
+        )
+        self.assertEqual([c["model_id"] for c in cands], ["coder-model"])
+        auto_cands, _ = router.select_candidates(
+            requested_model="auto",
+            messages=[{"role": "user", "content": "hello world"}],
+            session_id="sess-auto",
+        )
+        self.assertNotIn("excluded-from-auto", [c["model_id"] for c in auto_cands])
+        cloud_cands, _ = router.select_candidates(
+            requested_model="cloud",
+            messages=[{"role": "user", "content": "hello world"}],
+            session_id="sess-cloud",
+        )
+        self.assertIn("excluded-from-auto", [c["model_id"] for c in cloud_cands])
 
     def test_secret_forces_local_and_sticky_session(self) -> None:
         self._seed_models()

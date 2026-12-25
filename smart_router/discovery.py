@@ -1,14 +1,17 @@
-"""Dynamic model discovery and zero-list tier/cost classification."""
+"""Dynamic model discovery and config-driven locality/group classification."""
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
+import socket
 import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 import yaml
@@ -18,82 +21,7 @@ from .store import RouterStore
 logger = logging.getLogger(__name__)
 
 DEFAULT_DISCOVERY_TTL_S = 600.0  # 10 minutes
-
-# Default upstream endpoints matching the Tailnet + cloud setup; overridden/extended by config.yaml
-DEFAULT_UPSTREAM_PROVIDERS: list[dict[str, Any]] = [
-    {
-        "name": "local-fast",
-        "base_url": "http://zephyrus:8083/v1",
-        "api_key_env": "",
-        "is_local": True,
-        "default_tier": "local-fast",
-        "default_n_ctx": 65536,
-    },
-    {
-        "name": "local-balanced",
-        "base_url": "http://legion:8081/v1",
-        "api_key_env": "",
-        "is_local": True,
-        "default_tier": "local-balanced",
-        "default_n_ctx": 131072,
-    },
-    {
-        "name": "local-deep",
-        "base_url": "http://macbook-pro:8082/v1",
-        "api_key_env": "",
-        "is_local": True,
-        "default_tier": "local-deep",
-        "default_n_ctx": 131072,
-    },
-    {
-        "name": "groq",
-        "base_url": "https://api.groq.com/openai/v1",
-        "api_key_env": "GROQ_API_KEY",
-        "is_local": False,
-        "default_tier": "cloud-fast",
-        "default_n_ctx": 131072,
-    },
-    {
-        "name": "nararouter",
-        "base_url": "https://router.bynara.id/v1",
-        "api_key_env": "NARAROUTER_API_KEY",
-        "is_local": False,
-        "default_tier": "cloud-balanced",
-        "default_n_ctx": 131072,
-    },
-    {
-        "name": "zenmux",
-        "base_url": "https://zenmux.ai/api/v1",
-        "api_key_env": "ZENMUX_API_KEY",
-        "is_local": False,
-        "default_tier": "cloud-balanced",
-        "default_n_ctx": 131072,
-    },
-    {
-        "name": "openrouter",
-        "base_url": "https://openrouter.ai/api/v1",
-        "api_key_env": "OPENROUTER_API_KEY",
-        "is_local": False,
-        "default_tier": "cloud-balanced",
-        "default_n_ctx": 131072,
-    },
-    {
-        "name": "tokenrouter",
-        "base_url": "https://api.tokenrouter.com/v1",
-        "api_key_env": "TOKENROUTER_API_KEY",
-        "is_local": False,
-        "default_tier": "cloud-balanced",
-        "default_n_ctx": 131072,
-    },
-    {
-        "name": "gemini",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "api_key_env": "GEMINI_API_KEY",
-        "is_local": False,
-        "default_tier": "cloud-deep",
-        "default_n_ctx": 1048576,
-    },
-]
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 
 _FAST_RE = re.compile(r"(flash|mini|haiku|nano|lite|8b|9b|7b|4b|3b|2b|1b|instant|fast)", re.IGNORECASE)
 _DEEP_RE = re.compile(r"(opus|pro|ultra|deep|neon|carbon|70b|72b|120b|405b|550b|r1|reasoning|o1|o3|o4)", re.IGNORECASE)
@@ -104,57 +32,234 @@ def _hermes_home() -> Path:
     return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
 
 
-def load_router_config() -> dict[str, Any]:
+def _slugify(name: str) -> str:
+    return name.strip().lower().replace(" ", "-")
+
+
+def _load_hermes_config() -> dict[str, Any]:
     cfg_path = _hermes_home() / "config.yaml"
     if not cfg_path.exists():
         return {}
     try:
-        data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-        return data.get("smart_router") or {}
+        return yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     except Exception:
-        logger.debug("Failed to read smart_router config", exc_info=True)
+        logger.debug("Failed to read Hermes config.yaml", exc_info=True)
         return {}
 
 
-def get_configured_upstreams() -> list[dict[str, Any]]:
-    cfg_path = _hermes_home() / "config.yaml"
-    data: dict[str, Any] = {}
-    if cfg_path.exists():
-        try:
-            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-        except Exception:
-            data = {}
-    sr_cfg = data.get("smart_router") or {}
-    custom_sr = sr_cfg.get("providers")
-    if isinstance(custom_sr, list) and custom_sr:
-        return [dict(p) for p in custom_sr if isinstance(p, dict) and p.get("base_url")]
+def load_router_config() -> dict[str, Any]:
+    return _load_hermes_config().get("smart_router") or {}
 
-    upstreams = [dict(p) for p in DEFAULT_UPSTREAM_PROVIDERS]
-    seen_urls = {u["base_url"].rstrip("/").lower() for u in upstreams}
+
+def _is_local_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _TAILSCALE_CGNAT:
+        return True
+    return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
+
+
+def _is_local_url(base_url: str, *, local_hosts: Optional[list[str]] = None) -> bool:
+    """Detect whether a provider URL points to a local/loopback/LAN/Tailnet host."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+
+    # Configured host/suffix allowlist
+    for entry in local_hosts or []:
+        pat = str(entry).strip().lower().rstrip(".")
+        if not pat:
+            continue
+        if host == pat or (pat.startswith(".") and host.endswith(pat)) or host.endswith(f".{pat}"):
+            return True
+
+    # Loopback hostname
+    if host == "localhost":
+        return True
+    try:
+        return _is_local_ip(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+
+    # Local DNS suffixes
+    if host.endswith(".local") or host.endswith(".ts.net"):
+        return True
+
+    # Best-effort DNS resolution for bare LAN/Tailnet hostnames (e.g. Tailscale MagicDNS)
+    if "." not in host:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            for info in infos:
+                sockaddr = info[4]
+                if not sockaddr:
+                    continue
+                ip = ipaddress.ip_address(sockaddr[0])
+                if _is_local_ip(ip):
+                    return True
+        except OSError:
+            return False
+
+    return False
+
+
+def _find_override(overrides: dict[str, Any], *, raw_name: str, slug: str, url: str) -> dict[str, Any]:
+    if not isinstance(overrides, dict) or not overrides:
+        return {}
+    url_norm = url.rstrip("/").lower()
+    for key, val in overrides.items():
+        if not isinstance(val, dict):
+            continue
+        k = str(key).strip()
+        k_low = k.lower().rstrip("/")
+        if k == raw_name or k_low == raw_name.lower() or k_low == slug or k_low == url_norm:
+            return val
+    return {}
+
+
+def _normalize_groups(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = [p.strip().lower() for p in raw.split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        parts = [str(p).strip().lower() for p in raw]
+    else:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in parts:
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _apply_provider_settings(
+    base: dict[str, Any],
+    override: dict[str, Any],
+    *,
+    local_hosts: list[str],
+) -> Optional[dict[str, Any]]:
+    merged = dict(base)
+    if override:
+        if override.get("enabled") is False:
+            return None
+        for k in ("base_url", "api_key_env", "api_key", "groups", "group", "is_local", "tier", "default_tier", "n_ctx", "default_n_ctx"):
+            if k in override and override[k] is not None:
+                merged[k] = override[k]
+
+    url = str(merged.get("base_url") or "").strip().rstrip("/")
+    if not url:
+        return None
+    merged["base_url"] = url
+
+    # Resolve explicit groups (supports `groups: [auto, cloud]` or single `group: cloud`)
+    explicit_groups = _normalize_groups(merged.get("groups") if merged.get("groups") is not None else merged.get("group"))
+    has_explicit_groups = bool(explicit_groups)
+
+    if "is_local" in merged and merged["is_local"] is not None:
+        is_local = bool(merged["is_local"])
+    elif "local" in explicit_groups and "cloud" not in explicit_groups:
+        is_local = True
+    elif "cloud" in explicit_groups and "local" not in explicit_groups:
+        is_local = False
+    else:
+        is_local = _is_local_url(url, local_hosts=local_hosts)
+
+    if has_explicit_groups:
+        groups = explicit_groups
+    else:
+        groups = ["auto", "local" if is_local else "cloud"]
+
+    default_tier = str(
+        merged.get("tier")
+        or merged.get("default_tier")
+        or ("local-balanced" if is_local else "cloud-balanced")
+    ).strip()
+
+    n_ctx_override = merged.get("n_ctx") if merged.get("n_ctx") is not None else merged.get("default_n_ctx")
+    try:
+        n_ctx_int = int(n_ctx_override) if n_ctx_override is not None else 0
+    except (TypeError, ValueError):
+        n_ctx_int = 0
+
+    merged["is_local"] = is_local
+    merged["groups"] = groups
+    merged["routing_group"] = ",".join(groups)
+    merged["default_tier"] = default_tier
+    merged["default_n_ctx"] = max(0, n_ctx_int)
+    return merged
+
+
+def get_configured_upstreams() -> list[dict[str, Any]]:
+    """Build upstream provider list strictly from Hermes config.yaml.
+
+    Reads `custom_providers` and merges/adds entries from `smart_router.providers`,
+    then applies lightweight per-provider `smart_router.overrides` without
+    requiring callers to re-specify full provider definitions.
+    """
+    data = _load_hermes_config()
+    sr_cfg = data.get("smart_router") or {}
+    local_hosts = [str(h) for h in (sr_cfg.get("local_hosts") or []) if h]
+    overrides = sr_cfg.get("overrides") if isinstance(sr_cfg.get("overrides"), dict) else {}
+
+    by_url: dict[str, tuple[str, dict[str, Any]]] = {}
+
     for cp in data.get("custom_providers") or []:
         if not isinstance(cp, dict):
             continue
         url = str(cp.get("base_url") or cp.get("url") or "").strip().rstrip("/")
-        name = str(cp.get("name") or "").strip()
-        if not url or not name or url.lower() in seen_urls:
+        raw_name = str(cp.get("name") or "").strip()
+        if not url or not raw_name:
             continue
-        seen_urls.add(url.lower())
-        upstreams.append(
-            {
-                "name": name.lower().replace(" ", "-"),
-                "base_url": url,
-                "api_key_env": str(cp.get("key_env") or "").strip(),
-                "is_local": _is_local_url(url),
-                "default_tier": "local-balanced" if _is_local_url(url) else "cloud-balanced",
-                "default_n_ctx": 65536,
-            }
-        )
+        slug = _slugify(raw_name)
+        entry: dict[str, Any] = {
+            "name": slug,
+            "base_url": url,
+            "api_key_env": str(cp.get("key_env") or cp.get("api_key_env") or "").strip(),
+        }
+        by_url[url.lower()] = (raw_name, entry)
+
+    for sp in sr_cfg.get("providers") or []:
+        if not isinstance(sp, dict):
+            continue
+        url = str(sp.get("base_url") or sp.get("url") or "").strip().rstrip("/")
+        raw_name = str(sp.get("name") or "").strip()
+        if not url:
+            continue
+        key = url.lower()
+        existing_name, existing = by_url.get(key, (raw_name or url, {}))
+        merged = dict(existing)
+        merged.update(sp)
+        if not merged.get("name"):
+            merged["name"] = _slugify(existing_name)
+        else:
+            merged["name"] = _slugify(str(merged["name"]))
+        if sp.get("key_env") and not sp.get("api_key_env"):
+            merged["api_key_env"] = str(sp["key_env"]).strip()
+        by_url[key] = (raw_name or existing_name, merged)
+
+    upstreams: list[dict[str, Any]] = []
+    for key, (raw_name, entry) in by_url.items():
+        ov = _find_override(overrides, raw_name=raw_name, slug=entry["name"], url=entry["base_url"])
+        resolved = _apply_provider_settings(entry, ov, local_hosts=local_hosts)
+        if resolved is not None:
+            upstreams.append(resolved)
     return upstreams
 
 
-def _is_local_url(base_url: str) -> bool:
-    low = base_url.lower()
-    return any(h in low for h in ("127.0.0.1", "localhost", "::1", "zephyrus", "legion", "macbook-pro", ".ts.net"))
+def get_configured_groups() -> list[str]:
+    """Return top-level smart routing groups: auto, local, cloud, plus any custom groups."""
+    groups = ["auto", "local", "cloud"]
+    custom: set[str] = set()
+    for up in get_configured_upstreams():
+        for g in _normalize_groups(up.get("groups") or up.get("routing_group")):
+            if g and g not in ("auto", "local", "cloud"):
+                custom.add(g)
+    groups.extend(sorted(custom))
+    return groups
 
 
 def classify_model_prior(
@@ -173,7 +278,6 @@ def classify_model_prior(
             return ("local-deep", 0.03)
         return (default_tier if default_tier.startswith("local-") else "local-balanced", 0.02)
 
-    # Cloud model cost_prior
     cost_prior = 1.0
     if pricing and isinstance(pricing, dict):
         try:
@@ -197,18 +301,36 @@ def classify_model_prior(
     return (default_tier if default_tier.startswith("cloud-") else "cloud-balanced", cost_prior)
 
 
+def _detect_n_ctx(entry: dict[str, Any], default_n_ctx: int) -> int:
+    meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+    raw = (
+        meta.get("n_ctx")
+        or entry.get("context_length")
+        or entry.get("max_model_len")
+        or entry.get("input_token_limit")
+        or entry.get("max_context_length")
+        or entry.get("n_ctx")
+        or default_n_ctx
+    )
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return max(0, int(default_n_ctx or 0))
+
+
 def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[str, Any]]:
     provider = str(upstream["name"])
     base_url = str(upstream["base_url"]).rstrip("/")
     api_key_env = str(upstream.get("api_key_env") or "")
-    is_local = bool(upstream.get("is_local") or _is_local_url(base_url))
+    is_local = bool(upstream["is_local"]) if upstream.get("is_local") is not None else _is_local_url(base_url)
+    routing_group = str(upstream.get("routing_group") or ("auto,local" if is_local else "auto,cloud")).strip().lower()
     default_tier = str(upstream.get("default_tier") or ("local-balanced" if is_local else "cloud-balanced"))
-    default_n_ctx = int(upstream.get("default_n_ctx") or 32768)
+    default_n_ctx = int(upstream.get("default_n_ctx") or 0)
 
     items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
-    # OpenAI /v1/models format: {"data": [{"id": ..., "meta": {"n_ctx": ...}, "pricing": ...}]}
+    # OpenAI /v1/models format
     raw_data = payload.get("data") if isinstance(payload, dict) else None
     if isinstance(raw_data, list):
         for entry in raw_data:
@@ -218,18 +340,6 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
             if not mid or mid in seen_ids:
                 continue
             seen_ids.add(mid)
-            meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
-            n_ctx = (
-                meta.get("n_ctx")
-                or entry.get("context_length")
-                or entry.get("max_model_len")
-                or entry.get("input_token_limit")
-                or default_n_ctx
-            )
-            try:
-                n_ctx_int = int(n_ctx)
-            except (TypeError, ValueError):
-                n_ctx_int = default_n_ctx
             tier, cost_prior = classify_model_prior(
                 provider=provider,
                 model_id=mid,
@@ -245,13 +355,14 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
                     "base_url": base_url,
                     "api_key_env": api_key_env,
                     "is_local": is_local,
+                    "routing_group": routing_group,
                     "tier": tier,
-                    "n_ctx": n_ctx_int,
+                    "n_ctx": _detect_n_ctx(entry, default_n_ctx),
                     "cost_prior": cost_prior,
                 }
             )
 
-    # llama.cpp / Ollama fallback: {"models": [{"name": ..., "model": ...}]}
+    # llama.cpp / Ollama fallback
     raw_models = payload.get("models") if isinstance(payload, dict) else None
     if isinstance(raw_models, list):
         for entry in raw_models:
@@ -275,8 +386,9 @@ def _parse_models_payload(payload: Any, upstream: dict[str, Any]) -> list[dict[s
                     "base_url": base_url,
                     "api_key_env": api_key_env,
                     "is_local": is_local,
+                    "routing_group": routing_group,
                     "tier": tier,
-                    "n_ctx": default_n_ctx,
+                    "n_ctx": _detect_n_ctx(entry, default_n_ctx),
                     "cost_prior": cost_prior,
                 }
             )
@@ -308,9 +420,8 @@ class ModelDiscovery:
         for up in upstreams:
             key_env = str(up.get("api_key_env") or "").strip()
             api_key = os.environ.get(key_env, "").strip() if key_env else ""
-            is_local = bool(up.get("is_local") or _is_local_url(str(up.get("base_url") or "")))
+            is_local = bool(up["is_local"])
             if key_env and not api_key and not is_local:
-                # Skip cloud providers whose API key is not configured in the environment
                 continue
 
             base_url = str(up["base_url"]).rstrip("/")
@@ -324,8 +435,6 @@ class ModelDiscovery:
                     resp = client.get(models_url, headers=headers)
                 if 200 <= resp.status_code < 300:
                     parsed = _parse_models_payload(resp.json(), up)
-                    # Cap huge catalogs (e.g. OpenRouter returns 300+ models) to keep picker & DB snappy,
-                    # keeping all free/fast/deep models and top 40 overall per cloud provider
                     if not is_local and len(parsed) > 40:
                         parsed.sort(key=lambda m: (m["cost_prior"], m["model_id"]))
                         parsed = parsed[:40]

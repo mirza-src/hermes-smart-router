@@ -139,6 +139,20 @@ def classify_task(
     return ("EASY", is_private)
 
 
+def _model_groups(m: dict[str, Any]) -> set[str]:
+    raw = m.get("groups")
+    if isinstance(raw, (list, tuple, set)):
+        groups = {str(g).strip().lower() for g in raw if str(g).strip()}
+        if groups:
+            return groups
+    rg = str(m.get("routing_group") or "").strip().lower()
+    if rg:
+        groups = {g.strip() for g in rg.split(",") if g.strip()}
+        if groups:
+            return groups
+    return {"auto", "local" if m.get("is_local") else "cloud"}
+
+
 class SmartRouter:
     """Selects and ranks eligible upstream models with sticky caching and auto-escalation."""
 
@@ -146,12 +160,24 @@ class SmartRouter:
         self.store = store
         self.discovery = discovery
 
-    def _is_eligible(self, m: dict[str, Any], *, est_tokens: int, now: float, require_local: bool, require_cloud: bool) -> bool:
+    def _is_eligible(
+        self,
+        m: dict[str, Any],
+        *,
+        est_tokens: int,
+        now: float,
+        require_local: bool,
+        require_cloud: bool,
+        required_group: Optional[str] = None,
+    ) -> bool:
         if float(m.get("cooldown_until") or 0.0) > now:
             return False
-        if require_local and not m.get("is_local"):
+        m_groups = _model_groups(m)
+        if required_group and required_group not in m_groups:
             return False
-        if require_cloud and m.get("is_local"):
+        if require_local and not (m.get("is_local") or "local" in m_groups):
+            return False
+        if require_cloud and (m.get("is_local") and "cloud" not in m_groups):
             return False
         # Cloud provider must have API key in env if api_key_env is set
         key_env = str(m.get("api_key_env") or "").strip()
@@ -190,8 +216,16 @@ class SmartRouter:
         if req.startswith("smart_router/"):
             req = req[len("smart_router/"):]
 
-        # 1. Explicit concrete model selection: <provider>/<model_id> or exact <model_id>
-        if req not in VIRTUAL_MODELS:
+        # 1. Check custom routing groups (anything other than built-in virtual models)
+        pool_groups: set[str] = set()
+        for m in pool:
+            for g in _model_groups(m):
+                if g not in ("auto", "local", "cloud"):
+                    pool_groups.add(g)
+        required_group: Optional[str] = req.lower() if req.lower() in pool_groups else ("auto" if req.lower() == "auto" else None)
+
+        # 2. Explicit concrete model selection: <provider>/<model_id> or exact <model_id>
+        if req not in VIRTUAL_MODELS and req.lower() not in pool_groups:
             exact = []
             for m in pool:
                 full = f"{m['provider']}/{m['model_id']}"
@@ -201,16 +235,27 @@ class SmartRouter:
             if exact:
                 return (exact, "EXPLICIT")
 
-        # 2. Virtual model routing
+        # 3. Virtual model / group routing
         task_type, is_private = classify_task(messages, tools=tools, candidates=pool, requested_model=req)
-        require_local = req in ("local", "local-fast", "local-balanced", "local-deep") or (is_private and req != "cloud")
-        require_cloud = req == "cloud"
+        if required_group and required_group != "auto":
+            require_local = False
+            require_cloud = False
+        else:
+            require_local = req in ("local", "local-fast", "local-balanced", "local-deep") or (is_private and req != "cloud")
+            require_cloud = req == "cloud"
 
         eligible = [
             m
             for m in pool
             if (m["provider"], m["model_id"]) not in exclude
-            and self._is_eligible(m, est_tokens=est_tokens, now=now, require_local=require_local, require_cloud=require_cloud)
+            and self._is_eligible(
+                m,
+                est_tokens=est_tokens,
+                now=now,
+                require_local=require_local,
+                require_cloud=require_cloud,
+                required_group=required_group,
+            )
         ]
 
         # If strict local/cloud filter yielded nothing, relax to any healthy model that fits context

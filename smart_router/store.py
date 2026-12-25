@@ -39,8 +39,9 @@ class RouterStore:
                 base_url TEXT NOT NULL,
                 api_key_env TEXT NOT NULL DEFAULT '',
                 is_local INTEGER NOT NULL DEFAULT 0,
+                routing_group TEXT NOT NULL DEFAULT '',
                 tier TEXT NOT NULL DEFAULT 'cloud-balanced',
-                n_ctx INTEGER NOT NULL DEFAULT 32768,
+                n_ctx INTEGER NOT NULL DEFAULT 0,
                 cost_prior REAL NOT NULL DEFAULT 1.0,
                 score REAL NOT NULL DEFAULT 0.80,
                 total_calls INTEGER NOT NULL DEFAULT 0,
@@ -98,6 +99,10 @@ class RouterStore:
             );
             """
         )
+        # Lightweight migration for existing DBs missing routing_group
+        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(models)").fetchall()}
+        if "routing_group" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN routing_group TEXT NOT NULL DEFAULT ''")
         self._conn.commit()
 
     def upsert_discovered_models(self, models: list[dict[str, Any]]) -> None:
@@ -111,13 +116,14 @@ class RouterStore:
                     """
                     INSERT INTO models (
                         provider, model_id, display_name, base_url, api_key_env,
-                        is_local, tier, n_ctx, cost_prior, last_seen_at, discovered_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        is_local, routing_group, tier, n_ctx, cost_prior, last_seen_at, discovered_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(provider, model_id) DO UPDATE SET
                         display_name = excluded.display_name,
                         base_url = excluded.base_url,
                         api_key_env = excluded.api_key_env,
                         is_local = excluded.is_local,
+                        routing_group = excluded.routing_group,
                         tier = excluded.tier,
                         n_ctx = CASE WHEN excluded.n_ctx > 0 THEN excluded.n_ctx ELSE models.n_ctx END,
                         cost_prior = excluded.cost_prior,
@@ -130,8 +136,11 @@ class RouterStore:
                         m["base_url"],
                         m.get("api_key_env", ""),
                         1 if m.get("is_local") else 0,
+                        ",".join(str(g).strip().lower() for g in m["groups"] if str(g).strip())
+                        if isinstance(m.get("groups"), (list, tuple, set)) and m.get("groups")
+                        else str(m.get("routing_group") or ("auto,local" if m.get("is_local") else "auto,cloud")).strip().lower(),
                         m.get("tier", "cloud-balanced"),
-                        int(m.get("n_ctx") or 32768),
+                        int(m.get("n_ctx") or 0),
                         float(m.get("cost_prior", 1.0)),
                         now,
                         now,
